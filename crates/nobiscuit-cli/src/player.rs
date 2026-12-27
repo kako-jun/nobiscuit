@@ -54,6 +54,27 @@ impl Dir {
             Dir::North => Dir::East,
         }
     }
+
+    fn nearest(angle: f64) -> Dir {
+        let norm = angle.rem_euclid(std::f64::consts::TAU);
+        let quadrant = ((norm + std::f64::consts::FRAC_PI_4) / std::f64::consts::FRAC_PI_2) as u32 % 4;
+        match quadrant {
+            0 => Dir::East,
+            1 => Dir::South,
+            2 => Dir::West,
+            _ => Dir::North,
+        }
+    }
+}
+
+/// Control mode for player movement and turning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlayerMode {
+    /// Grid-based movement with 90-degree turns (Wizardry style).
+    #[default]
+    Classic,
+    /// Free continuous movement with smooth rotation and wall sliding (DOOM / Exit 8 style).
+    Modern,
 }
 
 /// Interpolation state for smooth grid movement / turning
@@ -78,6 +99,12 @@ enum Motion {
 /// 1.0 / MOVE_SPEED = seconds per tile.
 const MOVE_SPEED: f64 = 4.0;
 const TURN_SPEED: f64 = 6.0;
+/// Free-movement speed in tiles per second (modern mode).
+const FREE_MOVE_SPEED: f64 = 3.5;
+/// Free-turning speed in radians per second (modern mode).
+const FREE_TURN_SPEED: f64 = 2.2;
+/// Player collision radius in tile units (modern mode).
+const COLLISION_RADIUS: f64 = 0.25;
 
 pub struct Player {
     pub camera: Camera,
@@ -86,6 +113,7 @@ pub struct Player {
     grid_y: i32,
     facing: Dir,
     motion: Motion,
+    mode: PlayerMode,
 }
 
 impl Player {
@@ -104,6 +132,28 @@ impl Player {
             grid_y: gy,
             facing,
             motion: Motion::Idle,
+            mode: PlayerMode::default(),
+        }
+    }
+
+    pub fn mode(&self) -> PlayerMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: PlayerMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.motion = Motion::Idle;
+        if mode == PlayerMode::Classic {
+            // Snap continuous camera coordinates back to tile center and cardinal angle.
+            self.grid_x = self.camera.x.floor() as i32;
+            self.grid_y = self.camera.y.floor() as i32;
+            self.camera.x = self.grid_x as f64 + 0.5;
+            self.camera.y = self.grid_y as f64 + 0.5;
+            self.facing = Dir::nearest(self.camera.angle);
+            self.camera.angle = self.facing.angle();
         }
     }
 
@@ -117,6 +167,13 @@ impl Player {
     }
 
     pub fn update(&mut self, input: Option<&GameInput>, map: &dyn TileMap, dt: f64) {
+        match self.mode {
+            PlayerMode::Classic => self.update_classic(input, map, dt),
+            PlayerMode::Modern => self.update_modern(input, map, dt),
+        }
+    }
+
+    fn update_classic(&mut self, input: Option<&GameInput>, map: &dyn TileMap, dt: f64) {
         // Advance any in-progress animation
         match &mut self.motion {
             Motion::Moving {
@@ -192,6 +249,42 @@ impl Player {
         }
     }
 
+    fn update_modern(&mut self, input: Option<&GameInput>, map: &dyn TileMap, dt: f64) {
+        let Some(input) = input else { return };
+        match input {
+            GameInput::TurnLeft => {
+                self.camera.angle =
+                    (self.camera.angle - FREE_TURN_SPEED * dt).rem_euclid(std::f64::consts::TAU);
+            }
+            GameInput::TurnRight => {
+                self.camera.angle =
+                    (self.camera.angle + FREE_TURN_SPEED * dt).rem_euclid(std::f64::consts::TAU);
+            }
+            GameInput::MoveForward | GameInput::MoveBackward => {
+                let sign = if matches!(input, GameInput::MoveForward) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let step = FREE_MOVE_SPEED * dt * sign;
+                let move_x = self.camera.angle.cos() * step;
+                let move_y = self.camera.angle.sin() * step;
+
+                let next_x = self.camera.x + move_x;
+                if !collides_with_wall(next_x, self.camera.y, COLLISION_RADIUS, map) {
+                    self.camera.x = next_x;
+                }
+                let next_y = self.camera.y + move_y;
+                if !collides_with_wall(self.camera.x, next_y, COLLISION_RADIUS, map) {
+                    self.camera.y = next_y;
+                }
+                self.grid_x = self.camera.x.floor() as i32;
+                self.grid_y = self.camera.y.floor() as i32;
+            }
+            _ => {}
+        }
+    }
+
     fn try_grid_move(&mut self, dir: Dir, map: &dyn TileMap) {
         let nx = self.grid_x + dir.dx();
         let ny = self.grid_y + dir.dy();
@@ -232,4 +325,115 @@ fn lerp_angle(from: f64, to: f64, t: f64) -> f64 {
         diff += std::f64::consts::TAU;
     }
     from + diff * t
+}
+
+/// Circle-vs-tile collision check against solid map cells.
+fn collides_with_wall(x: f64, y: f64, radius: f64, map: &dyn TileMap) -> bool {
+    let min_x = (x - radius).floor() as i32;
+    let max_x = (x + radius).floor() as i32;
+    let min_y = (y - radius).floor() as i32;
+    let max_y = (y + radius).floor() as i32;
+    let r_sq = radius * radius;
+    for ty in min_y..=max_y {
+        for tx in min_x..=max_x {
+            if !map.is_solid(tx, ty) {
+                continue;
+            }
+            let closest_x = x.clamp(tx as f64, (tx + 1) as f64);
+            let closest_y = y.clamp(ty as f64, (ty + 1) as f64);
+            let dx = x - closest_x;
+            let dy = y - closest_y;
+            if dx * dx + dy * dy < r_sq {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nobiscuit_map::NobiscuitMap;
+    use crate::tiles::TILE_EMPTY;
+
+    fn open_room(w: usize, h: usize) -> NobiscuitMap {
+        let mut map = NobiscuitMap::new(w, h);
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                map.set(x, y, TILE_EMPTY);
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn defaults_to_classic_mode() {
+        let player = Player::new(1.5, 1.5);
+        assert_eq!(player.mode(), PlayerMode::Classic);
+    }
+
+    #[test]
+    fn modern_mode_rotates_and_moves_continuously() {
+        let map = open_room(7, 7);
+        let mut player = Player::new(3.5, 3.5);
+        player.set_mode(PlayerMode::Modern);
+
+        player.update(Some(&GameInput::TurnRight), &map, 0.1);
+        assert!(
+            player.camera.angle > 0.0 && player.camera.angle < std::f64::consts::FRAC_PI_4,
+            "expected small continuous rotation, got {}",
+            player.camera.angle
+        );
+
+        let start_x = player.camera.x;
+        let start_y = player.camera.y;
+        player.update(Some(&GameInput::MoveForward), &map, 0.1);
+        let moved = ((player.camera.x - start_x).powi(2) + (player.camera.y - start_y).powi(2))
+            .sqrt();
+        assert!((moved - FREE_MOVE_SPEED * 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn modern_mode_slides_along_wall_without_clipping() {
+        // Wall at x = 4 (open_room(5, 6) has empty x in 1..=3); player faces diagonally toward (+x, +y).
+        let map = open_room(5, 6);
+        let mut player = Player::new(3.5, 2.5);
+        player.set_mode(PlayerMode::Modern);
+        player.camera.x = 4.0 - COLLISION_RADIUS - 0.01;
+        player.camera.y = 2.5;
+        player.camera.angle = std::f64::consts::FRAC_PI_4;
+
+        player.update(Some(&GameInput::MoveForward), &map, 0.1);
+
+        assert!(
+            player.camera.x <= 4.0 - COLLISION_RADIUS,
+            "player clipped into wall: x={}",
+            player.camera.x
+        );
+        assert!(
+            player.camera.y > 2.5,
+            "player should slide along the wall on y axis: y={}",
+            player.camera.y
+        );
+    }
+
+    #[test]
+    fn switching_modern_to_classic_snaps_to_grid_and_cardinal_angle() {
+        let mut player = Player::new(2.5, 2.5);
+        player.set_mode(PlayerMode::Modern);
+        player.camera.x = 3.2;
+        player.camera.y = 2.8;
+        player.camera.angle = std::f64::consts::FRAC_PI_2 + 0.1;
+
+        player.set_mode(PlayerMode::Classic);
+
+        assert_eq!(player.mode(), PlayerMode::Classic);
+        assert_eq!(player.camera.x, 3.5);
+        assert_eq!(player.camera.y, 2.5);
+        assert_eq!(player.grid_x, 3);
+        assert_eq!(player.grid_y, 2);
+        assert_eq!(player.facing, Dir::South);
+        assert!((player.camera.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+    }
 }

@@ -7,6 +7,7 @@ pub enum GameInput {
     TurnLeft,
     TurnRight,
     ToggleMinimap,
+    ToggleControlMode,
     Confirm, // Enter / Space — confirm selection
     Retry,   // Y key — only meaningful in Result phase
     Decline, // N key — only meaningful in Result phase
@@ -55,6 +56,13 @@ pub fn poll_input(timeout: Duration) -> Option<GameInput> {
                     modifiers,
                     ..
                 } if modifiers.contains(KeyModifiers::CONTROL) => Some(GameInput::Quit),
+                KeyEvent {
+                    code: KeyCode::Char('c'),
+                    modifiers,
+                    ..
+                } if !modifiers.contains(KeyModifiers::CONTROL) => {
+                    Some(GameInput::ToggleControlMode)
+                }
                 KeyEvent {
                     code: KeyCode::Esc, ..
                 } => Some(GameInput::Quit),

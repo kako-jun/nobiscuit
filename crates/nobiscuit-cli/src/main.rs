@@ -17,7 +17,7 @@ use termray::{Color, FlatHeightMap, Framebuffer, TileMap, render_floor_ceiling, 
 
 use crate::game::{EndingPhase, FADE_DURATION, GamePhase, GameState, World};
 use crate::input::{GameInput, poll_input};
-use crate::player::Player;
+use crate::player::{Player, PlayerMode};
 use crate::terminal::TerminalRenderer;
 use crate::textures::NobiscuitTextures;
 
@@ -107,6 +107,7 @@ fn main() {
                         | GameInput::TurnLeft
                         | GameInput::TurnRight
                         | GameInput::ToggleMinimap
+                        | GameInput::ToggleControlMode
                         | GameInput::Retry
                         | GameInput::Decline
                         | GameInput::AnyKey,
@@ -124,6 +125,18 @@ fn main() {
                         Some(GameInput::Quit) => break,
                         Some(GameInput::ToggleMinimap) => {
                             state.activate_minimap();
+                        }
+                        Some(GameInput::ToggleControlMode) => {
+                            let next = match player.mode() {
+                                PlayerMode::Classic => PlayerMode::Modern,
+                                PlayerMode::Modern => PlayerMode::Classic,
+                            };
+                            player.set_mode(next);
+                            let label = match next {
+                                PlayerMode::Classic => "CLASSIC",
+                                PlayerMode::Modern => "MODERN",
+                            };
+                            state.message = Some((label.to_string(), 1.5));
                         }
                         _ => {}
                     }
