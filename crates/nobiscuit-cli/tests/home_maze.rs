@@ -1343,3 +1343,205 @@ fn decorative_shoji_form_runs_not_scatter() {
         }
     });
 }
+
+/// Issue #42: biscuit totals taper with world size. The per-floor count
+/// is BISCUIT_COUNT_FACTOR * sqrt(empty cells), capped at the old flat
+/// 1/3 density, so seed-42 totals land near the issue's guidelines
+/// (85 / 200 / 600 / 1,600 / 3,700) instead of growing linearly
+/// (85 / 274 / 1,531 / 6,637 / 23,734). Exact totals are pinned for
+/// seed 42 (generation is deterministic); each must also sit within
+/// 15% of its guideline, and the biscuit share of empty cells must
+/// strictly shrink from tier to tier.
+#[test]
+fn biscuit_totals_taper_with_world_size() {
+    // (spins, guideline total from Issue #42, exact seed-42 total).
+    // The spins=1 row has no guideline in the issue: the single-floor
+    // world has only 17 empty cells, so it exercises the
+    // MIN_BISCUITS_PER_FLOOR clamp rather than the formula.
+    let tiers: [(u32, usize, usize); 6] = [
+        (1, 5, 5),
+        (3, 85, 74),
+        (5, 200, 189),
+        (8, 600, 622),
+        (11, 1600, 1687),
+        (16, 3700, 4027),
+    ];
+    let mut densities: Vec<f64> = Vec::new();
+    for (spins, guideline, exact) in tiers {
+        let p = game::maze_params_from_spins(spins);
+        let world = game::World::new(
+            p.num_floors,
+            p.width,
+            p.height,
+            &mut StdRng::seed_from_u64(42),
+        );
+        let mut biscuits = 0usize;
+        let mut empties = 0usize;
+        for f in &world.floors {
+            biscuits += f
+                .sprites
+                .iter()
+                .filter(|s| s.sprite_type == game::SPRITE_BISCUIT)
+                .count();
+            for y in 0..f.map.height() {
+                for x in 0..f.map.width() {
+                    if f.map.get(x as i32, y as i32) == Some(TILE_EMPTY) {
+                        empties += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            biscuits, exact,
+            "spins={spins} seed-42 biscuit total changed (guideline {guideline})"
+        );
+        let guideline = guideline as f64;
+        assert!(
+            (biscuits as f64 - guideline).abs() <= guideline * 0.15,
+            "spins={spins} total {biscuits} is more than 15% off guideline {guideline}"
+        );
+        densities.push(biscuits as f64 / empties as f64);
+    }
+    for pair in densities.windows(2) {
+        assert!(
+            pair[0] > pair[1],
+            "density must taper monotonically across tiers: {densities:?}"
+        );
+    }
+}
+
+/// Issue #42: the reveal flash fires only on every 5th pickup and
+/// lasts 0.75 s; each biscuit restores 0.30 hunger; the paid M-key
+/// minimap keeps its old behaviour (3 s, 0.03 hunger cost). The values
+/// are asserted as literals on purpose: comparing against the
+/// BISCUIT_* constants themselves would let a constant edit (e.g.
+/// restore back to the old 0.15) pass the suite silently.
+#[test]
+fn biscuit_pickup_reveal_cadence_and_hunger_restore() {
+    let m = scene(&[], false);
+    let sprites: Vec<termray::Sprite> = (2..=7)
+        .map(|x| termray::Sprite {
+            x: x as f64 + 0.5,
+            y: 4.5,
+            sprite_type: game::SPRITE_BISCUIT,
+        })
+        .collect();
+    let mut world = game::World {
+        floors: vec![game::Floor {
+            map: m,
+            sprites,
+            floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            shafts: vec![],
+        }],
+        current_floor: 0,
+    };
+    let mut state = game::GameState::new();
+    assert!(!state.debug_mode, "test requires normal (non-debug) mode");
+    for n in 1..=6u32 {
+        state.hunger = 0.1;
+        state.update(&mut world, n as f64 + 1.5, 4.5, 0.0);
+        assert_eq!(state.biscuits_eaten, n, "pickup {n} not registered");
+        assert!(
+            (state.hunger - (0.1 + 0.30)).abs() < 1e-9,
+            "pickup {n} restored {}, expected 0.30",
+            state.hunger - 0.1
+        );
+        if n == 5 {
+            assert!(
+                state.minimap_reveal_all,
+                "pickup {n} must flash the full map"
+            );
+            assert!(state.show_minimap);
+            assert!(
+                (state.minimap_timer - 0.75).abs() < 1e-9,
+                "flash lasts {}, expected 0.75",
+                state.minimap_timer
+            );
+            // Let the flash expire before the next pickup.
+            state.update(&mut world, 11.5, 1.5, 1.0);
+            assert!(!state.minimap_reveal_all && !state.show_minimap);
+        } else {
+            assert!(
+                !state.minimap_reveal_all && !state.show_minimap,
+                "pickup {n} must not reveal the map"
+            );
+        }
+    }
+    // M-key minimap is unchanged: 3 s display at a 0.03 hunger cost.
+    state.hunger = 0.5;
+    state.activate_minimap();
+    assert!(state.show_minimap && !state.minimap_reveal_all);
+    assert!((state.minimap_timer - 3.0).abs() < 1e-9);
+    assert!((state.hunger - 0.47).abs() < 1e-9);
+}
+
+/// Issue #42: the reveal flash must never shorten a longer display
+/// already running. With the paid M-key minimap up (3 s), the 5th
+/// biscuit still turns the full-map reveal on, but the timer stays at
+/// 3 s — the flash takes the max, it does not overwrite.
+#[test]
+fn biscuit_flash_never_shortens_m_key_minimap() {
+    let m = scene(&[], false);
+    let sprites: Vec<termray::Sprite> = (2..=6)
+        .map(|x| termray::Sprite {
+            x: x as f64 + 0.5,
+            y: 4.5,
+            sprite_type: game::SPRITE_BISCUIT,
+        })
+        .collect();
+    let mut world = game::World {
+        floors: vec![game::Floor {
+            map: m,
+            sprites,
+            floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            shafts: vec![],
+        }],
+        current_floor: 0,
+    };
+    let mut state = game::GameState::new();
+    assert!(!state.debug_mode, "test requires normal (non-debug) mode");
+    // Eat 4 biscuits: no flash yet.
+    for n in 1..=4u32 {
+        state.update(&mut world, n as f64 + 1.5, 4.5, 0.0);
+        assert_eq!(state.biscuits_eaten, n);
+        assert!(!state.minimap_reveal_all && !state.show_minimap);
+    }
+    // Bring up the M-key minimap, then eat the 5th biscuit.
+    state.hunger = 0.5;
+    state.activate_minimap();
+    assert!(state.show_minimap && !state.minimap_reveal_all);
+    assert!((state.minimap_timer - 3.0).abs() < 1e-9);
+    state.update(&mut world, 6.5, 4.5, 0.0);
+    assert_eq!(state.biscuits_eaten, 5);
+    assert!(
+        state.minimap_reveal_all,
+        "5th pickup must turn the full-map reveal on"
+    );
+    assert!(
+        (state.minimap_timer - 3.0).abs() < 1e-9,
+        "flash must not shorten the M-key display: timer is {}",
+        state.minimap_timer
+    );
+}
+
+/// Issue #42: the reveal rule's expected duty cycle. At the maximum
+/// biscuit density (1/3 of empty cells — the formula's cap on normal
+/// floors) and the classic move speed of 4 tiles/s, pickups average
+/// one per (3 tiles / 4 tiles/s) = 0.75 s of walking, so the expected
+/// revealed share of walking time stays below the 25% ceiling the
+/// issue sets.
+#[test]
+fn biscuit_reveal_duty_cycle_stays_below_ceiling() {
+    let flash_seconds_per_pickup =
+        game::MINIMAP_BISCUIT_DURATION / game::BISCUIT_REVEAL_EVERY as f64;
+    // Seconds of walking between pickups at the cap density: one
+    // biscuit per 3 tiles, covered at the classic 4 tiles/s. (This
+    // 0.75 is the pickup interval; it is numerically equal to the
+    // flash duration by coincidence, not by definition.)
+    let min_seconds_per_pickup = 3.0 / 4.0;
+    let expected_duty = flash_seconds_per_pickup / min_seconds_per_pickup;
+    assert!(
+        expected_duty < 0.25,
+        "expected revealed share of walking time is {expected_duty:.2}"
+    );
+}

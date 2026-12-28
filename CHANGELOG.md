@@ -21,6 +21,20 @@ All notable changes to nobiscuit are documented in this file. The format is base
   same way. Mode is toggled in-game only; it is not persisted.
 
 ### Changed
+- Biscuit density tapers with world size (#42): the per-floor count is
+  now 4.5 × √(empty tiles), capped at the old flat density of 1/3 of
+  empty tiles and floored at 5, instead of a flat 1/3 everywhere.
+  Seed-42 world totals drop from 85 / 274 / 1,531 / 6,637 / 23,734 to
+  74 / 189 / 622 / 1,687 / 4,027 across the 25x19x2F – 121x91x12F
+  tiers, so clearing the largest world is no longer a ~5-hour walk.
+  To compensate, each biscuit restores 0.30 hunger instead of 0.15
+  (drain unchanged at 0.02/s): exploration stays sustainable at the
+  sparser densities while long backtracks through eaten areas still
+  pressure the player. The pickup minimap reveal is also throttled:
+  only every 5th biscuit flashes the full map, for 0.75 s instead of
+  2 s on every pickup, so the revealed share of walking time falls
+  from ~100% to an expected ~20% at the densest normal-floor density
+  (the paid M-key minimap is unchanged).
 - Corridors now form a network instead of a single straight strip (#33):
   a floor can reserve a second corridor segment in a band beside the main
   corridor, overlapping its x-range, and the two segments join DIRECTLY
