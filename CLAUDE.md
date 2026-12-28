@@ -35,7 +35,7 @@ cargo clippy                        # lint
 | main.rs | Game loop (input → update → render → present) |
 | terminal.rs | Half-block ANSI renderer with delta flushing |
 | input.rs | Non-blocking crossterm key polling |
-| maze.rs | Non-overlapping BSP house plan and region-pair connections |
+| maze.rs | Band-layout house plan (scale per the 2026-12-28 owner ruling, larger than Issue #4) with room roles and region-pair connections |
 | player.rs | Grid-based Wizardry-style movement with animation |
 | minimap.rs | Semi-transparent 2D map overlay |
 | game.rs | Game state (hunger, biscuit pickup, escape) |
@@ -51,7 +51,7 @@ Raycasting primitives live in the [termray](https://github.com/kako-jun/termray)
 ## Current features
 
 - Multi-floor maze (1–12 floors connected by stairs)
-- BSP house plans: bounded rectangular rooms (interior 3–9 cells), one reserved width-3 main hallway with entrances on both sides, and one opening per adjacent region pair. Room-to-room doors/windows plus a spanning tree and limited loops keep partitions intact. One connected floor; no overlapping island bounds or wall-off fallback. Fixed top-floor goal template
+- Band-layout house plans (#38): room interiors 3–5 x 3–4 cells (2-high beside the corridor) (scale enlarged from Issue #4 under the owner's 2026-12-28 likeness-first ruling; rooms structured with tatami/furniture), one width-2 corridor spanning part of the floor, one opening per adjacent region pair. Rooms carry roles (genkan/living/kitchen/bath/toilet/bedroom) that decide door types and floor materials; spanning-tree edges are always doors, extra loops may be pass-through windows between living/bedroom space, so no room's only entrance is a window. Connectivity is verified in all builds with seed-advance regeneration on failure. Fixed top-floor goal template
 - Doors (fusuma, kitchen, toilet, genkan) with auto-open/close and corridor-hub structure
 - Solid decorative windows and walk-through window openings (TILE_WINDOW_PASS=12), with depth-composited frames visible from both rooms
 - Shoji tiles (wooden lattice + washi paper, embedded in wall — upper 20% / lower 30% wall frame)
