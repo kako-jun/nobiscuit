@@ -1621,15 +1621,18 @@ fn biscuit_totals_taper_with_world_size() {
     // Re-measured again for Issue #47: block formation changes the
     // selected-opening set in connect_regions (intra-block doors are
     // force-selected, window runs are built from contiguous chains),
-    // shifting the stream again — spins=5 rises by 1, spins=11 drops
-    // by 1, spins=16 rises by 2; the other tiers coincide.
+    // shifting the stream again — against the #45 values, spins=5
+    // rises by 1, spins=8 by 1, spins=11 drops by 2 and spins=16
+    // rises by 4; the other tiers coincide. (The intermediate #47
+    // values moved once more when the block tie-break hash was
+    // widened to the full 64 bits in review.)
     let tiers: [(u32, usize, usize); 6] = [
         (1, 5, 5),
         (3, 85, 74),
         (5, 200, 188),
-        (8, 600, 623),
-        (11, 1600, 1715),
-        (16, 3700, 4041),
+        (8, 600, 624),
+        (11, 1600, 1714),
+        (16, 3700, 4043),
     ];
     let mut densities: Vec<f64> = Vec::new();
     for (spins, guideline, exact) in tiers {
@@ -2043,7 +2046,7 @@ fn modern_free_movement_wraps_across_the_seam() {
 /// room to room by doors read off the finished map.
 #[test]
 fn room_blocks_form_on_planned_floors() {
-    for seed in [1u64, 7, 42] {
+    for seed in [1u64, 7, 42, 3, 15, 23, 30, 58] {
         let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(seed));
         let mut rng = StdRng::seed_from_u64(seed);
         let plan = maze::WorldPlan::new(31, 25, 3, &mut rng);

@@ -433,12 +433,15 @@ fn room_adjacency(rooms: &[Room]) -> Vec<Vec<usize>> {
     adj
 }
 
-/// Deterministic per-layout jitter for block candidate tie-breaks,
-/// derived from the member rooms' own geometry. Unlike the room index
-/// (band-major, so index order leans toward the top bands) a geometry
-/// hash is position-scattered, and unlike the rng it consumes nothing
-/// from the caller's stream, so block formation never shifts the
-/// downstream generation pins.
+/// Deterministic per-layout tie-break hash for block candidates,
+/// derived from the member rooms' own geometry and used as the
+/// secondary sort key after area. The full 64-bit hash makes exact
+/// (area, hash) ties — which would fall back to iteration order —
+/// practically impossible, and the hash is non-monotonic in the
+/// coordinates, so it carries no positional signal (unlike the room
+/// index, which is band-major and would lean toward the top bands).
+/// Unlike the rng it consumes nothing from the caller's stream, so
+/// block formation itself never shifts downstream generation pins.
 fn block_jitter(rooms: &[Room], members: &[usize]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &i in members {
@@ -448,7 +451,7 @@ fn block_jitter(rooms: &[Room], members: &[usize]) -> u64 {
             h = h.wrapping_mul(0x100_0000_01b3);
         }
     }
-    h % 3
+    h
 }
 
 /// Assign roles for one floor and form the spatial blocks (Issue
@@ -468,10 +471,12 @@ fn block_jitter(rooms: &[Room], members: &[usize]) -> u64 {
 /// - a bedroom plus a small adjacent room forms the bedroom block
 ///   (the small room reads as its closet).
 ///
-/// Selection is by area plus a geometry-hash jitter (`block_jitter`),
-/// never by position: blocks can appear anywhere on the floor and a
-/// block's kind never reveals where it sits (owner principle, Issue
-/// #45). Roles are deterministic given the plan.
+/// Selection is by area with the geometry hash (`block_jitter`) as
+/// the tie-break: nothing reads position as a signal, blocks can
+/// appear anywhere on the floor, and a block's kind never reveals
+/// where it sits (owner principle, Issue #45 — the resulting spread
+/// is pinned by the anchor-distribution oracle). Roles are
+/// deterministic given the plan.
 fn assign_roles(rooms: &mut [Room], rng: &mut impl Rng) -> BlockReport {
     let mut report = BlockReport::default();
     if rooms.is_empty() {
@@ -873,12 +878,10 @@ fn connect_regions(
     // house and never routes its internal traffic through a corridor.
     // Like the tree edges these keep placement phase 0: the pillar
     // repair may relocate a block opening within its pair but never
-    // remove it. Block pairs are also excluded from the window
-    // selections below (window runs, loop windows, the forced window
-    // — which may fall back to a block pair only when no other pair
-    // can carry its guarantee, and even then only to a seam-only
-    // pair, since every interior block pair is already selected
-    // here): a block's internal openings are doors.
+    // remove it. That pre-selection is also what carries the
+    // no-window-inside-a-block invariant (a block pair is never
+    // unselected when the window passes run); the window selections
+    // below additionally exclude block pairs as defense in depth.
     for (i, e) in edges.iter().enumerate() {
         if !selected[i] && is_block_pair(e) && !e.candidates.is_empty() {
             selected[i] = true;
@@ -952,6 +955,7 @@ fn connect_regions(
     // restricted to candidates on the line (see the placement phase).
     let mut window_run: Option<WindowRun> = None;
     let mut run_restrict: HashMap<usize, (bool, usize)> = HashMap::new();
+    let mut run_line_ban: HashSet<usize> = HashSet::new();
     if rng.gen_bool(ANOMALY_WINDOW_RUN_CHANCE) {
         // A candidate cell sits on a horizontal wall line only when
         // the pair's regions are north/south of it, and on a vertical
@@ -1073,6 +1077,18 @@ fn connect_regions(
                 line,
                 openings: es.len(),
             });
+            // The line belongs to the run: any OTHER pair with a
+            // candidate on the same line is barred from becoming a
+            // window in the passes below (it may still open as a
+            // door). Since Issue #47 a run is a chain along part of
+            // the line, and a stray loop window further down the
+            // same wall would read as part of the run while sitting
+            // far outside its 9-cell spacing.
+            for (j, e) in edges.iter().enumerate() {
+                if !es.contains(&j) && e.a != e.b && on_line(e, horizontal, line) {
+                    run_line_ban.insert(j);
+                }
+            }
         }
     }
     let report = AnomalyReport {
@@ -1112,6 +1128,7 @@ fn connect_regions(
                 && !is_cc(e)
                 && !touches_door_zone(e)
                 && !is_block_pair(e)
+                && !run_line_ban.contains(&i)
                 && window_allowed(rooms, corridor_id, e.a, e.b)
                 && rng.gen_bool(0.5);
             degree[e.a] += 1;
@@ -1176,7 +1193,7 @@ fn connect_regions(
         // (a seam-only window pair does not make a window route in the
         // flat projection); fall back step by step so the route
         // guarantee still holds on cramped floors.
-        let find_window = |allow_zone: bool, interior_only: bool, allow_block: bool| {
+        let find_window = |allow_zone: bool, interior_only: bool, allow_run_line: bool| {
             edges
                 .iter()
                 .enumerate()
@@ -1185,7 +1202,8 @@ fn connect_regions(
                         && e.a != e.b
                         && !is_cc(e)
                         && (allow_zone || !touches_door_zone(e))
-                        && (allow_block || !is_block_pair(e))
+                        && !is_block_pair(e)
+                        && (allow_run_line || !run_line_ban.contains(i))
                         && (!interior_only || !e.candidates.is_empty())
                         && window_allowed(rooms, corridor_id, e.a, e.b)
                 })
@@ -3432,10 +3450,12 @@ mod tests {
     /// Issue #45: a window run is a real line of pass-through windows:
     /// at least 3 windows survive on the reported wall line, each with
     /// a region on both sides, strung along the line without big gaps.
+    /// (Sample widened for Issue #47: the first 8 runs in 400 seeds,
+    /// up from the first 5 in 200.)
     #[test]
     fn window_run_is_a_line_of_windows() {
         let mut found = 0;
-        for seed in 0..200u64 {
+        for seed in 0..400u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let (map, rooms, _, corridors, report, _) =
                 generate_maze_full_annotated(31, 25, &mut rng);
@@ -3479,11 +3499,11 @@ mod tests {
                 "window run scattered: gap {max_gap} seed={seed} cells={cells:?}"
             );
             assert!(verify_connectivity(&map, 31, 25), "seed={seed}");
-            if found >= 5 {
+            if found >= 8 {
                 break;
             }
         }
-        assert!(found >= 3, "window runs too rare in sweep: {found}");
+        assert!(found >= 5, "window runs too rare in sweep: {found}");
     }
 
     /// Regression (Issue #45 review): the room-to-room door guarantee
@@ -3946,8 +3966,11 @@ mod tests {
                         ),
                         "bedroom block door seed={seed} {w}x{h}"
                     );
-                    // The closet is the smaller of the pair and small
-                    // in absolute terms (a closet, not a second hall).
+                    // The closet is the smaller of the pair. The
+                    // 12-cell bound is emergent — it follows from
+                    // picking the smallest adjacent room, it is not
+                    // a construction rule — and is pinned here as a
+                    // measured property of the sweep.
                     let small = rooms[a].area().min(rooms[b].area());
                     assert!(small <= 12, "closet too big ({small}) seed={seed} {w}x{h}");
                 }

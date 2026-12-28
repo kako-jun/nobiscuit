@@ -20,23 +20,22 @@ All notable changes to nobiscuit are documented in this file. The format is base
   rooms connect room to room by doors only: every intra-block
   pair sharing an interior wall is force-opened as a door after
   the spanning tree, and block pairs are excluded from all window
-  selections (a window run also disqualifies any wall line whose
-  eligible coverage has a hole punched by a block pair, a tree
-  door or a window-ineligible pair). Corridors stay outside the
-  blocks. Selection is by area plus a geometry-hash jitter and
-  consumes no rng, so downstream generation pins are unchanged;
+  selections. Corridors stay outside the blocks. Selection is by
+  area with a geometry-hash tie-break and consumes no rng;
   placement is position-independent — measured on 24 seeds at
   121x91, every ninth of the floor held 8–15% of water-block
   anchors. Floors form zero to a few blocks; the goal floor
   template is unchanged. Side effects on earlier pins, re-measured
-  and recorded in the tests: the Issue #45 window-run pinned
+  and recorded in the tests (the shifts come from the changed
+  selected-opening set in connect_regions, not from rng use in
+  role assignment): the Issue #45 window-run pinned
   encounter moved from seed 46 to seed 63 (same wall line, 16; the
   door-zone pin at seed 1 is unchanged), window runs are now built
   from contiguous chains of pairs along a line so the placed
   windows are structurally at most 9 cells apart (the run rate
   settles slightly lower: about 2.5% of planned floors at 31x25,
   from 3.5%), and the Issue #42 seed-42 biscuit totals shift by
-  +1 / −1 / +2 on the spins=5 / 11 / 16 tiers.
+  +1 / +1 / −2 / +4 on the spins=5 / 8 / 11 / 16 tiers.
 - Anomaly floors (#45): the house occasionally breaks its own
   uniformity, in three ways. A non-goal floor boundary rolls 4% to
   carry a cluster of 2–4 staircases instead of one — same slot band
