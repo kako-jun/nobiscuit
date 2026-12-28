@@ -69,11 +69,14 @@ const MINIMAP_M_KEY_DURATION: f64 = 3.0;
 /// Biscuit reveal flash duration (Issue #42, was 2.0 s on every pickup).
 pub const MINIMAP_BISCUIT_DURATION: f64 = 0.75;
 /// Only every BISCUIT_REVEAL_EVERY-th biscuit triggers the reveal flash
-/// (Issue #42). Biscuits are never denser than 1 per 3 empty cells and
-/// classic movement covers 4 tiles/s, so even on the densest floor a
-/// pickup occurs at most once per ~0.75 s of walking; the expected
-/// revealed share of walking time is therefore at most
+/// (Issue #42). On normal floors biscuits are at most 1 per 3 empty
+/// cells (the MIN_BISCUITS_PER_FLOOR minimum can exceed that cap on
+/// very small floors) and classic movement covers 4 tiles/s, so at the
+/// cap density a pickup occurs on average once per ~0.75 s of walking
+/// and the expected revealed share of walking time is about
 /// (0.75 / 5) / 0.75 = 20%, and far less on larger, sparser floors.
+/// That 20% is an expectation under even spacing, not a hard bound:
+/// placement is shuffled, so clustered pickups can flash back-to-back.
 pub const BISCUIT_REVEAL_EVERY: u32 = 5;
 /// Hunger restored per biscuit (Issue #42: raised from 0.15 to offset
 /// the sparser biscuit density on large floors; the 0.02/s drain is
