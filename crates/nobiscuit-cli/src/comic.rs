@@ -16,6 +16,14 @@ pub const PAPER: Color = Color::rgb(255, 255, 255);
 /// Minimum luminance drop between a pixel and a brighter 4-neighbor to draw a
 /// 1px manga ink outline on the darker side of the boundary.
 const EDGE_THRESHOLD: u8 = 28;
+/// Minimum chroma difference between a pixel and a more vibrant 4-neighbor to
+/// draw a 1px ink outline (keeps golden biscuits and goals outlined against
+/// similar-luminance tatami floors).
+const CHROMA_EDGE_THRESHOLD: u8 = 40;
+/// High-chroma foreground accents (biscuits, goal orbs) get a luminance lift
+/// so they read as bright inked objects rather than blending into floor tones.
+const ACCENT_CHROMA_MIN: u8 = 70;
+const ACCENT_LUMA_MIN: u8 = 85;
 
 /// Visual rendering mode toggled during play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,6 +56,14 @@ pub fn luminance(c: Color) -> u8 {
     ((77 * c.r as u32 + 150 * c.g as u32 + 29 * c.b as u32) >> 8) as u8
 }
 
+/// Simple RGB chroma (`max - min`) used to separate vibrant foreground pickups
+/// (biscuits, goals) from low-chroma architectural surfaces in monochrome mode.
+fn chroma(c: Color) -> u8 {
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    max - min
+}
+
 /// Map a luminance value and framebuffer coordinate to pure `INK` or `PAPER`
 /// using seven ordered manga screentone bands (strictly increasing paper
 /// density: 0%, 12.5%, 33.3%, 50%, 75%, 93.75%, 100%).
@@ -77,27 +93,44 @@ pub fn apply(fb: &mut Framebuffer) {
     let w = fb.width();
     let h = fb.height();
     let mut luma_buf = vec![0u8; w * h];
+    let mut chroma_buf = vec![0u8; w * h];
     for y in 0..h {
         for x in 0..w {
-            luma_buf[y * w + x] = luminance(fb.get_pixel(x, y));
+            let c = fb.get_pixel(x, y);
+            luma_buf[y * w + x] = luminance(c);
+            chroma_buf[y * w + x] = chroma(c);
         }
     }
 
     for y in 0..h {
         for x in 0..w {
-            let luma = luma_buf[y * w + x];
-            // Draw a 1px ink outline on the darker side of sharp luminance jumps
-            // (wall/ceiling/floor seams, doors, sprites) without eating white HUD text.
-            let is_darker_edge = (x + 1 < w
-                && luma_buf[y * w + (x + 1)].saturating_sub(luma) >= EDGE_THRESHOLD)
-                || (x > 0 && luma_buf[y * w + (x - 1)].saturating_sub(luma) >= EDGE_THRESHOLD)
-                || (y + 1 < h && luma_buf[(y + 1) * w + x].saturating_sub(luma) >= EDGE_THRESHOLD)
-                || (y > 0 && luma_buf[(y - 1) * w + x].saturating_sub(luma) >= EDGE_THRESHOLD);
+            let idx = y * w + x;
+            let luma = luma_buf[idx];
+            let chr = chroma_buf[idx];
 
-            let out = if is_darker_edge {
+            let neighbors = [
+                (x + 1 < w).then(|| idx + 1),
+                (x > 0).then(|| idx - 1),
+                (y + 1 < h).then(|| idx + w),
+                (y > 0).then(|| idx - w),
+            ];
+
+            // Draw a 1px ink outline on the darker (or lower-chroma) side of
+            // sharp boundaries without eating white HUD text or bright pickups.
+            let is_outline = neighbors.into_iter().flatten().any(|n| {
+                luma_buf[n].saturating_sub(luma) >= EDGE_THRESHOLD
+                    || chroma_buf[n].saturating_sub(chr) >= CHROMA_EDGE_THRESHOLD
+            });
+
+            let out = if is_outline {
                 INK
             } else {
-                tone_pixel(luma, x, y)
+                let effective_luma = if chr >= ACCENT_CHROMA_MIN && luma >= ACCENT_LUMA_MIN {
+                    luma.saturating_add(chr)
+                } else {
+                    luma
+                };
+                tone_pixel(effective_luma, x, y)
             };
             fb.set_pixel(x, y, out);
         }
@@ -186,5 +219,33 @@ mod tests {
             assert_eq!(fb.get_pixel(3, y), PAPER, "bright side must stay paper");
             assert_eq!(fb.get_pixel(4, y), INK, "darker seam must be inked");
         }
+    }
+
+    #[test]
+    fn biscuit_on_similar_luma_floor_gets_ink_outline_and_bright_fill() {
+        // Golden biscuit (220, 180, 80 -> luma 180, chroma 140) on a muted
+        // tatami floor of nearly identical luminance (175, 180, 160 -> luma 176, chroma 20).
+        let floor = Color::rgb(175, 180, 160);
+        let biscuit = Color::rgb(220, 180, 80);
+        let mut fb = Framebuffer::new(10, 10);
+        for y in 0..10 {
+            for x in 0..10 {
+                let c = if (3..7).contains(&x) && (3..7).contains(&y) {
+                    biscuit
+                } else {
+                    floor
+                };
+                fb.set_pixel(x, y, c);
+            }
+        }
+        apply(&mut fb);
+        // Biscuit interior renders bright solid PAPER.
+        assert_eq!(fb.get_pixel(4, 4), PAPER);
+        assert_eq!(fb.get_pixel(5, 5), PAPER);
+        // Adjacent floor ring gets a crisp INK outline around the biscuit.
+        assert_eq!(fb.get_pixel(2, 4), INK);
+        assert_eq!(fb.get_pixel(7, 4), INK);
+        assert_eq!(fb.get_pixel(4, 2), INK);
+        assert_eq!(fb.get_pixel(4, 7), INK);
     }
 }
