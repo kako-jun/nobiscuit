@@ -20,6 +20,8 @@ All notable changes to nobiscuit are documented in this file. The format is base
   genkan sanwado is large two-cell mortar slabs with speckle and
   stone flecks; wet-area floors are two smaller tiles per cell; the
   ceiling is a pale board ceiling (half-cell boards, faint seams).
+  Board seam lines run continuously across cell borders (board
+  tone, grain phase and cross joints are per-cell).
   Fusuma gain a full dark-wood frame and a dark-bronze hikite pull
   near the meeting stile (the centred gold plaque is gone); the
   kitchen door gains two moulded panels and a round knob; the

@@ -272,14 +272,14 @@ fn fusuma_texture(
         return Color::rgb(r, g, b);
     }
     // Hikite pull (Issue #10): a small dark-bronze recessed pull near
-    // the meeting stile at mid height — not a gold plaque floating in
-    // the centre of the paper. The side alternates with the tile hash
-    // so a side-by-side pair tends to show its pulls meeting in the
-    // middle, like the two-panel closet in Nobita's room.
+    // a stile at mid height — not a gold plaque floating in the
+    // centre of the paper. Which side varies per tile with the tile
+    // hash (sample_wall receives no coordinates, so true alternation
+    // between neighbouring panels is not expressible here).
     let (pull_lo, pull_hi, inner_lo, inner_hi) = if tile_hash % 2 == 0 {
-        (0.855, 0.945, 0.875, 0.925)
+        (0.86, 0.94, 0.878, 0.922)
     } else {
-        (0.055, 0.145, 0.075, 0.125)
+        (0.06, 0.14, 0.078, 0.122)
     };
     let in_pull_x = (pull_lo..=pull_hi).contains(&wall_x);
     let in_pull_y = (0.455..=0.555).contains(&wall_y);
@@ -498,16 +498,21 @@ impl WallTexturer for NobiscuitTextures {
 // ---------------- Floor / ceiling texturing ----------------
 
 fn cell_hash(wx: f64, wy: f64) -> u32 {
-    let tile_ix = wx.floor() as u32;
-    let tile_iy = wy.floor() as u32;
+    // Cast through i64 so negative coordinates (the torus renderer
+    // samples shifted copies, Issue #44) wrap instead of saturating
+    // to 0 — positive coordinates hash exactly as before.
+    let tile_ix = wx.floor() as i64 as u32;
+    let tile_iy = wy.floor() as i64 as u32;
     tile_ix.wrapping_mul(2654435761) ^ tile_iy.wrapping_mul(2246822519)
 }
 
 /// Fine deterministic 2D grain hash in [0, 1) for plaster / mortar
-/// speckle (Issue #10).
+/// speckle (Issue #10). Indices go through `floor` + i64 so negative
+/// coordinates (torus shifted copies) wrap instead of collapsing to
+/// the zero row/column.
 fn fine_grain(x: f64, y: f64, scale: f64, seed: u32) -> f64 {
-    let gx = (x * scale) as u32;
-    let gy = (y * scale) as u32;
+    let gx = (x * scale).floor() as i64 as u32;
+    let gy = (y * scale).floor() as i64 as u32;
     let h = gx
         .wrapping_mul(374761393)
         .wrapping_add(gy.wrapping_mul(668265263))
@@ -544,10 +549,12 @@ fn floor_kind_color(kind: FloorKind, wx: f64, wy: f64, brightness: f64) -> Color
             if tx < 0.03 || tx > 0.97 {
                 return base.darken(brightness * variation * 0.78);
             }
-            // Igusa weave: fine striations across the mat.
-            let weave = 0.98 + 0.035 * (((wy * 56.0) as u32 % 2) as f64);
+            // Igusa weave: fine striations across the mat. The stripe
+            // parity goes through floor/rem_euclid so it survives
+            // negative coordinates on torus shifted copies.
+            let weave = 0.965 + 0.035 * (((wy * 56.0).floor() as i64).rem_euclid(2) as f64);
             // A whisper of lengthwise fibre variation.
-            let fibre = 0.98 + 0.04 * fine_grain(wx, wy, 9.0, 11);
+            let fibre = 0.98 + 0.02 * fine_grain(wx, wy, 9.0, 11);
             base.darken(brightness * variation * weave * fibre)
         }
         FloorKind::Wood => {
@@ -560,11 +567,11 @@ fn floor_kind_color(kind: FloorKind, wx: f64, wy: f64, brightness: f64) -> Color
             let joint_seed = hash ^ plank.wrapping_mul(40503);
             let joint_x = ((joint_seed % 80) as f64) / 80.0;
             let on_joint = (tx - joint_x).abs() < 0.012;
-            let grain = 0.96
+            let grain = 0.95
                 + 0.05
                     * (wx * 3.0 + (joint_seed % 17) as f64).sin()
                     * (0.5 + 0.5 * (wy * 44.0).sin());
-            let plank_tone = 0.94 + 0.09 * (((hash >> 3) + plank) % 10) as f64 / 10.0;
+            let plank_tone = 0.92 + 0.08 * (((hash >> 3) + plank) % 10) as f64 / 10.0;
             let mut factor = variation * grain * plank_tone;
             if seam {
                 factor *= 0.68;
@@ -580,7 +587,7 @@ fn floor_kind_color(kind: FloorKind, wx: f64, wy: f64, brightness: f64) -> Color
             let sub_x = (tx * 2.0) as u32;
             let sub_y = (ty * 2.0) as u32;
             let grout = (tx * 2.0).fract() < 0.06 || (ty * 2.0).fract() < 0.06;
-            let checker = if (sub_x + sub_y) % 2 == 0 { 0.95 } else { 1.02 };
+            let checker = if (sub_x + sub_y) % 2 == 0 { 0.94 } else { 1.0 };
             if grout {
                 base.darken(brightness * 0.66)
             } else {
@@ -619,12 +626,15 @@ fn ceiling_tile_color(_wx: f64, wy: f64, base: Color, brightness: f64) -> Color 
     // The seam darkening must stay faint: a seam straight ahead is
     // magnified by the ceiling projection into a wide band, so a
     // strong seam reads as a stain rather than a board joint.
-    let board = (wy * 2.0) as u32;
-    let seam = (wy * 2.0).fract() < 0.025 || (wy * 2.0).fract() > 0.985;
+    // rem_euclid/floor keep the pattern continuous for the negative
+    // coordinates of torus shifted copies.
+    let board = ((wy * 2.0).floor() as i64).rem_euclid(4);
+    let seam_fract = (wy * 2.0).rem_euclid(1.0);
+    let seam = seam_fract < 0.025 || seam_fract > 0.985;
     if seam {
         return base.darken(brightness * 0.95);
     }
-    let tone = 0.99 + 0.02 * ((board % 4) as f64) / 3.0;
+    let tone = 0.97 + 0.03 * (board as f64) / 3.0;
     base.darken(brightness * tone)
 }
 
@@ -784,6 +794,174 @@ mod tests {
         );
         let paper = tex.sample_wall(TILE_DOOR_FUSUMA, 0.5, 0.5, HitSide::Vertical, 1.0, 2);
         assert!(paper.r > 200, "fusuma paper too dark: {paper:?}");
+    }
+
+    #[test]
+    fn patterns_survive_negative_coordinates() {
+        // Torus floors are sampled as shifted copies (Issue #44), so
+        // pattern functions receive negative coordinates; the pattern
+        // must stay continuous there, not collapse to a constant.
+        let tex = NobiscuitTextures::default();
+        // Ceiling: a seam point and a mid-board point exist at
+        // negative wy too, with the seam darker.
+        let seam = tex.sample_ceiling(-1.5, -2.5, 1.0);
+        let mid = tex.sample_ceiling(-1.5, -2.25, 1.0);
+        assert!(seam.r < mid.r, "negative ceiling seam: {seam:?} vs {mid:?}");
+        // Tatami weave stripes still alternate at negative wy.
+        let kinds = Rc::new(vec![FloorKind::Tatami; 4]);
+        let tex = NobiscuitTextures::with_floor_kinds(kinds, 2, 2);
+        let a = tex.sample_floor(-0.5, -0.51, 1.0);
+        let b = tex.sample_floor(-0.5, -0.49, 1.0);
+        assert_ne!(a, b, "weave vanished at negative wy: {a:?} vs {b:?}");
+        // Stone speckle varies with x at negative coordinates.
+        let kinds = Rc::new(vec![FloorKind::Stone; 64]);
+        let tex = NobiscuitTextures::with_floor_kinds(kinds, 8, 8);
+        let samples: Vec<Color> = (0..8)
+            .map(|i| tex.sample_floor(-3.0 + i as f64 * 0.37, 0.5, 1.0))
+            .collect();
+        let distinct = samples.iter().filter(|c| **c != samples[0]).count();
+        assert!(distinct >= 3, "stone speckle collapsed: {samples:?}");
+    }
+
+    #[test]
+    fn shoji_has_koshi_ita_board_at_the_bottom() {
+        let tex = NobiscuitTextures::default();
+        // sy = (0.66 - 0.20) / 0.50 = 0.92: the wooden board.
+        let board = tex.sample_wall(TILE_SHOJI, 0.38, 0.66, HitSide::Vertical, 1.0, 1);
+        assert!(
+            board.r > board.b + 40 && board.r < 190,
+            "koshi board not light wood: {board:?}"
+        );
+        // sy = 0.3 at x=0.38 clears every lattice bar: washi paper.
+        let paper = tex.sample_wall(TILE_SHOJI, 0.38, 0.35, HitSide::Vertical, 1.0, 1);
+        assert!(paper.r > 200, "shoji paper too dark: {paper:?}");
+    }
+
+    #[test]
+    fn window_glass_grades_sky_to_garden() {
+        let tex = NobiscuitTextures::default();
+        let top = tex.sample_wall(TILE_WINDOW, 0.3, 0.25, HitSide::Vertical, 1.0, 5);
+        let bottom = tex.sample_wall(TILE_WINDOW, 0.3, 0.72, HitSide::Vertical, 1.0, 5);
+        assert!(
+            top.b > bottom.b + 15,
+            "no sky-to-garden gradient: {top:?} vs {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn corridor_floor_has_four_boards_per_cell() {
+        let kinds = Rc::new(vec![FloorKind::Wood; 4]);
+        let tex = NobiscuitTextures::with_floor_kinds(kinds, 2, 0);
+        // Walk ty across one cell and count the dark seam bands.
+        let mut bands = 0;
+        let mut in_band = false;
+        for i in 0..200 {
+            let ty = i as f64 / 200.0;
+            let c = tex.sample_floor(0.5, ty, 1.0);
+            let dark = (c.r as u32) < 120;
+            if dark && !in_band {
+                bands += 1;
+            }
+            in_band = dark;
+        }
+        assert_eq!(bands, 4, "expected 4 board seams per cell, got {bands}");
+    }
+
+    #[test]
+    fn stone_joints_are_two_cell_slabs() {
+        let kinds = Rc::new(vec![FloorKind::Stone; 64]);
+        let tex = NobiscuitTextures::with_floor_kinds(kinds, 8, 0);
+        let mean = |x0: f64, x1: f64| {
+            let n = 24;
+            (0..n)
+                .map(|i| {
+                    let x = x0 + (x1 - x0) * i as f64 / (n - 1) as f64;
+                    tex.sample_floor(x, 0.5, 1.0).r as u32
+                })
+                .sum::<u32>() as f64
+                / n as f64
+        };
+        // Around the x=2 joint the mean drops; mid-slab (1.2..1.8,
+        // which a per-cell joint layout would also cut at x=1..2
+        // boundaries... the x=1 line is NOT a joint in the 2-cell
+        // layout) it does not.
+        let joint = mean(1.93, 2.07);
+        let mid = mean(1.25, 1.75);
+        assert!(
+            joint < mid - 4.0,
+            "no 2-cell slab joint at x=2: joint {joint:.1} vs mid {mid:.1}"
+        );
+    }
+
+    #[test]
+    fn water_floor_grout_is_darker_than_tile() {
+        let kinds = Rc::new(vec![FloorKind::Water; 4]);
+        let tex = NobiscuitTextures::with_floor_kinds(kinds, 2, 0);
+        let grout = tex.sample_floor(0.02, 0.25, 1.0);
+        let tile = tex.sample_floor(0.25, 0.25, 1.0);
+        assert!(
+            (grout.r as u32) < (tile.r as u32) * 85 / 100,
+            "grout not darker: {grout:?} vs {tile:?}"
+        );
+    }
+
+    #[test]
+    fn genkan_door_has_iron_pull_and_plank_grooves() {
+        let tex = NobiscuitTextures::default();
+        let pull = tex.sample_wall(TILE_DOOR_GENKAN, 0.82, 0.50, HitSide::Vertical, 1.0, 1);
+        assert!(pull.r < 70 && pull.g < 70, "pull not dark iron: {pull:?}");
+        let groove = tex.sample_wall(TILE_DOOR_GENKAN, 0.25, 0.50, HitSide::Vertical, 1.0, 1);
+        let face = tex.sample_wall(TILE_DOOR_GENKAN, 0.35, 0.50, HitSide::Vertical, 1.0, 1);
+        assert!(
+            (groove.r as u32) < (face.r as u32) * 75 / 100,
+            "groove not darker than plank face: {groove:?} vs {face:?}"
+        );
+    }
+
+    #[test]
+    fn toilet_door_window_is_frosted_pale() {
+        let tex = NobiscuitTextures::default();
+        let glass = tex.sample_wall(TILE_DOOR_TOILET, 0.44, 0.225, HitSide::Vertical, 1.0, 1);
+        assert!(glass.b > 180, "toilet window not pale frosted: {glass:?}");
+        let wood = tex.sample_wall(TILE_DOOR_TOILET, 0.5, 0.6, HitSide::Vertical, 1.0, 1);
+        assert!(
+            glass.b > wood.b + 60,
+            "window should stand out from the door wood: {glass:?} vs {wood:?}"
+        );
+    }
+
+    #[test]
+    fn fusuma_pull_side_varies_with_tile_hash() {
+        let tex = NobiscuitTextures::default();
+        // Odd hash: pull on the left side.
+        let pull = tex.sample_wall(TILE_DOOR_FUSUMA, 0.10, 0.505, HitSide::Vertical, 1.0, 3);
+        assert!(pull.r < 140, "odd-hash pull missing on the left: {pull:?}");
+        // ... and the right side is plain paper for that hash.
+        let paper = tex.sample_wall(TILE_DOOR_FUSUMA, 0.90, 0.505, HitSide::Vertical, 1.0, 3);
+        assert!(
+            paper.r > 200,
+            "odd-hash right side should be paper: {paper:?}"
+        );
+    }
+
+    #[test]
+    fn wall_speckle_varies_at_fine_scale() {
+        let tex = NobiscuitTextures::default();
+        // At fixed wall_x every other wall factor (grain, patch,
+        // members) is constant, so stepping wall_y across speckle
+        // rows (scale 40 per tile) isolates the speckle: neighbouring
+        // rows must differ somewhere along a short run.
+        let mut differs = false;
+        let mut prev = tex.sample_wall(1, 0.5, 0.45, HitSide::Vertical, 1.0, 1);
+        for i in 1..7 {
+            let y = 0.45 + i as f64 * 0.026;
+            let c = tex.sample_wall(1, 0.5, y, HitSide::Vertical, 1.0, 1);
+            if (c.r as i32 - prev.r as i32).abs() >= 2 {
+                differs = true;
+            }
+            prev = c;
+        }
+        assert!(differs, "wall reads perfectly flat — speckle missing");
     }
 
     #[test]
