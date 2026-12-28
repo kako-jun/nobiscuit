@@ -602,7 +602,7 @@ fn floor_kind_color(kind: FloorKind, wx: f64, wy: f64, brightness: f64) -> Color
                 || (wx * 0.5).fract().abs() > 0.97
                 || (wy * 0.5).fract().abs() < 0.03
                 || (wy * 0.5).fract().abs() > 0.97;
-            let speckle = 0.93 + 0.13 * fine_grain(wx, wy, 14.0, 29);
+            let speckle = 0.93 + 0.07 * fine_grain(wx, wy, 14.0, 29);
             let fleck = fine_grain(wx, wy, 5.0, 47);
             let mut factor = variation * speckle;
             if fleck > 0.93 {
