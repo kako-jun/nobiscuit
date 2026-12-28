@@ -53,8 +53,8 @@ impl NobiscuitTextures {
 
 fn wall_texture(wall_x: f64, wall_y: f64, side: HitSide, brightness: f64, tile_hash: u32) -> Color {
     // Anime-2005 palette approximations (Issue #38): cream walls
-    // (#F2EAD8), with the dark-wood members (#6B4A2F) expressed through
-    // the nageshi rail and baseboard darkening below.
+    // (#F2EAD8); the wooden members (nageshi rail, baseboard, pillar
+    // lines) are drawn in the actual dark-wood colour #6B4A2F below.
     let (base_r, base_g, base_b) = match side {
         HitSide::Vertical => (242.0, 234.0, 216.0),
         HitSide::Horizontal => (233.0, 223.0, 201.0),
@@ -129,8 +129,8 @@ fn window_texture(
 
     if in_frame || on_mullion {
         let base = match side {
-            HitSide::Vertical => (120.0, 80.0, 50.0),
-            HitSide::Horizontal => (105.0, 70.0, 42.0),
+            HitSide::Vertical => (107.0, 74.0, 47.0),
+            HitSide::Horizontal => (94.0, 64.0, 40.0),
         };
         let r = (base.0 * brightness).clamp(0.0, 255.0) as u8;
         let g = (base.1 * brightness).clamp(0.0, 255.0) as u8;
