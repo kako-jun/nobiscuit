@@ -1209,12 +1209,18 @@ fn connect_regions(
                 })
                 .map(|(i, _)| i)
         };
+        // Fallback order: interior pairs before seam-only pairs at
+        // every step (a seam-only window makes no window route in
+        // the flat projection), and within each of those tiers the
+        // run-line ban (Issue #47, cosmetic) yields before the
+        // interior preference does; the door-zone avoidance is the
+        // innermost preference.
         if let Some(i) = find_window(false, true, false)
             .or_else(|| find_window(true, true, false))
-            .or_else(|| find_window(false, false, false))
-            .or_else(|| find_window(true, false, false))
             .or_else(|| find_window(false, true, true))
             .or_else(|| find_window(true, true, true))
+            .or_else(|| find_window(false, false, false))
+            .or_else(|| find_window(true, false, false))
             .or_else(|| find_window(false, false, true))
             .or_else(|| find_window(true, false, true))
         {

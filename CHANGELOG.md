@@ -31,8 +31,9 @@ All notable changes to nobiscuit are documented in this file. The format is base
   role assignment): the Issue #45 window-run pinned
   encounter moved from seed 46 to seed 63 (same wall line, 16; the
   door-zone pin at seed 1 is unchanged), window runs are now built
-  from contiguous chains of pairs along a line so the placed
-  windows are structurally at most 9 cells apart (the run rate
+  from contiguous chains of pairs along a line so the run's own
+  placed windows are structurally at most 9 cells apart (the run
+  rate
   settles slightly lower: about 2.5% of planned floors at 31x25,
   from 3.5%), and the Issue #42 seed-42 biscuit totals shift by
   +1 / +1 / −2 / +4 on the spins=5 / 8 / 11 / 16 tiers.
