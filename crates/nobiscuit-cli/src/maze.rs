@@ -87,10 +87,46 @@ fn compose(total: usize, parts: &[usize], rng: &mut impl Rng) -> Option<Vec<usiz
     Some(out)
 }
 
+/// Choose a run of 1–2 consecutive segments in a neighbouring band to
+/// become a second corridor segment (Issue #33). The run must overlap
+/// the main corridor's x-range by at least 4 cells (so the shared wall
+/// offers junction candidates clear of both jambs), must not cover the
+/// whole band (at least one segment stays a room), and — in the spawn
+/// band — must not swallow the spawn segment. Returns segment indices.
+fn pick_corridor_run(
+    segs: &[(usize, usize)],
+    cx0: usize,
+    cx1: usize,
+    protect_first: bool,
+    rng: &mut impl Rng,
+) -> Option<(usize, usize)> {
+    let n = segs.len();
+    let mut options = Vec::new();
+    for f in 0..n {
+        for l in f..=(f + 1).min(n - 1) {
+            if f == 0 && l == n - 1 {
+                continue; // never the whole band
+            }
+            if protect_first && f == 0 {
+                continue; // keep the spawn segment a room
+            }
+            let rx0 = segs[f].0;
+            let rx1 = segs[l].0 + segs[l].1 - 1;
+            let overlap = (rx1.min(cx1) as i64 - rx0.max(cx0) as i64 + 1).max(0) as usize;
+            if overlap >= 4 {
+                options.push((f, l));
+            }
+        }
+    }
+    options.choose(rng).copied()
+}
+
 /// Lay out one floor as bands of rooms plus, on floors big enough, one
 /// width-2 corridor that spans only part of the floor instead of running
-/// wall to wall as a single spine. Returns the rooms and the corridor
-/// rectangle (interior coordinates), if a corridor was reserved.
+/// wall to wall as a single spine. Where a neighbouring band can host a
+/// second corridor segment overlapping the first, both are returned:
+/// `connect_regions` joins them directly (Issue #33). Returns the rooms
+/// and the corridor rectangles (interior coordinates).
 ///
 /// Scale (owner ruling, 2026-12-28): likeness to the Nobi house outranks
 /// Issue #4's original 2x2-4x3 dimensions, so interiors are 3-5 x 3-4
@@ -100,7 +136,7 @@ fn compose(total: usize, parts: &[usize], rng: &mut impl Rng) -> Option<Vec<usiz
 /// the symptom: large *empty* rooms. Rooms are kept structured by role
 /// floors, tatami edging and furniture, and the visual checks across
 /// seeds/sizes guard the hall reading.
-fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Option<Room>) {
+fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Vec<Room>) {
     // Column segmentation is drawn per band, not shared across the whole
     // floor: a single global lattice reads as a facility grid of identical
     // boxes on the minimap, while real houses stagger their partitions.
@@ -177,40 +213,94 @@ fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Option
         }
     });
 
+    // Main corridor rectangle (if a corridor band was reserved).
+    let main_corridor: Option<Room> = corridor_band.and_then(|band| {
+        corridor_span.map(|(first, last)| {
+            let col_pitches = &col_pitches_per_band[band];
+            let col_x = starts(col_pitches);
+            let w: usize = col_pitches[first..=last].iter().sum::<usize>() - 1;
+            Room {
+                x: col_x[first],
+                y: row_y[band],
+                w,
+                h: row_pitches[band] - 1,
+                role: RoomRole::Bedroom,
+            }
+        })
+    });
+    // Second corridor segment (Issue #33) in a band beside the corridor
+    // band, overlapping the main corridor so the two can join directly.
+    let secondary: Option<(usize, usize, usize, Room)> = main_corridor.and_then(|mc| {
+        let band = corridor_band.expect("corridor band exists with a corridor");
+        let mut cand_bands: Vec<usize> = Vec::new();
+        if band > 0 {
+            cand_bands.push(band - 1);
+        }
+        if band + 1 < row_pitches.len() {
+            cand_bands.push(band + 1);
+        }
+        cand_bands.shuffle(rng);
+        for b in cand_bands {
+            let col_pitches = &col_pitches_per_band[b];
+            let col_x = starts(col_pitches);
+            let segs: Vec<(usize, usize)> = col_pitches
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (col_x[i], p - 1))
+                .collect();
+            if let Some((f, l)) = pick_corridor_run(&segs, mc.x, mc.x + mc.w - 1, b == 0, rng) {
+                let w: usize = col_pitches[f..=l].iter().sum::<usize>() - 1;
+                return Some((
+                    b,
+                    f,
+                    l,
+                    Room {
+                        x: col_x[f],
+                        y: row_y[b],
+                        w,
+                        h: row_pitches[b] - 1,
+                        role: RoomRole::Bedroom,
+                    },
+                ));
+            }
+        }
+        None
+    });
+
     let mut rooms = Vec::new();
-    let mut corridor = None;
+    let mut corridors: Vec<Room> = Vec::new();
+    if let Some(mc) = main_corridor {
+        corridors.push(mc);
+    }
+    if let Some((_, _, _, sc)) = secondary {
+        corridors.push(sc);
+    }
     for (band, &pitch_h) in row_pitches.iter().enumerate() {
         let col_pitches = &col_pitches_per_band[band];
         let col_x = starts(col_pitches);
         for (seg, &pitch_w) in col_pitches.iter().enumerate() {
-            let rect = Room {
-                x: col_x[seg],
-                y: row_y[band],
-                w: pitch_w - 1,
-                h: pitch_h - 1,
-                role: RoomRole::Bedroom,
-            };
             if Some(band) == corridor_band {
                 if let Some((first, last)) = corridor_span {
-                    if seg == first {
-                        let w: usize = col_pitches[first..=last].iter().sum::<usize>() - 1;
-                        corridor = Some(Room {
-                            x: col_x[first],
-                            y: row_y[band],
-                            w,
-                            h: pitch_h - 1,
-                            role: RoomRole::Bedroom,
-                        });
-                    }
                     if (first..=last).contains(&seg) {
                         continue;
                     }
                 }
             }
-            rooms.push(rect);
+            if let Some((sb, f, l, _)) = secondary {
+                if band == sb && (f..=l).contains(&seg) {
+                    continue;
+                }
+            }
+            rooms.push(Room {
+                x: col_x[seg],
+                y: row_y[band],
+                w: pitch_w - 1,
+                h: pitch_h - 1,
+                role: RoomRole::Bedroom,
+            });
         }
     }
-    (rooms, corridor)
+    (rooms, corridors)
 }
 
 /// Assign roles for one floor: the spawn room is the genkan, the largest
@@ -267,10 +357,14 @@ fn root(parent: &mut [usize], mut n: usize) -> usize {
     n
 }
 
-/// The role of a region: rooms carry their own role; the corridor region
-/// (id == rooms.len()) reports `None`.
+/// The role of a region: rooms carry their own role; corridor regions
+/// report `None`. Corridor regions are numbered from `rooms.len()`
+/// upward — since Issue #33 a floor can hold several corridor segments
+/// (a main corridor plus directly joined branch segments), so
+/// `corridor_id` is the FIRST corridor region id and every id from
+/// there on is a corridor.
 fn role_of(rooms: &[Room], corridor_id: Option<usize>, id: usize) -> Option<RoomRole> {
-    if Some(id) == corridor_id {
+    if corridor_id.is_some_and(|base| id >= base) {
         None
     } else {
         rooms.get(id).map(|r| r.role)
@@ -358,7 +452,19 @@ fn connect_regions(
         .map(|((a, b), candidates)| Connection { a, b, candidates })
         .collect();
     edges.shuffle(rng);
-    let region_count = rooms.len() + usize::from(corridor_id.is_some());
+    // Corridor regions are the ids from `corridor_id` upward (Issue #33:
+    // a floor may hold several corridor segments).
+    let is_corridor = |id: usize| corridor_id.is_some_and(|base| id >= base);
+    let is_cc = |e: &Connection| is_corridor(e.a) && is_corridor(e.b);
+    // Region ids run over rooms and every corridor segment; derive the
+    // count from the owner grid so multi-corridor floors (Issue #33)
+    // size the union-find correctly.
+    let region_count = owner
+        .iter()
+        .copied()
+        .filter(|&v| v != usize::MAX)
+        .max()
+        .map_or(0, |m| m + 1);
     let mut parent: Vec<_> = (0..region_count).collect();
     let mut selected = vec![false; edges.len()];
     let mut is_window = vec![false; edges.len()];
@@ -371,7 +477,13 @@ fn connect_regions(
     let mut order: Vec<usize> = (0..edges.len()).collect();
     order.sort_by_key(|&i| {
         let e = &edges[i];
-        usize::from(!corridor_id.is_some_and(|c| e.a == c || e.b == c))
+        if is_cc(e) {
+            0 // corridor network first: segments join before rooms hang off them
+        } else if is_corridor(e.a) || is_corridor(e.b) {
+            1
+        } else {
+            2
+        }
     });
     for &i in &order {
         let e = &edges[i];
@@ -402,7 +514,10 @@ fn connect_regions(
                 continue; // first pass: only rescue dead ends
             }
             selected[i] = true;
-            is_window[i] = window_allowed(rooms, corridor_id, e.a, e.b) && rng.gen_bool(0.5);
+            // A corridor<->corridor junction is an open passage, never a
+            // window (Issue #33), so cc edges are excluded here.
+            is_window[i] =
+                !is_cc(e) && window_allowed(rooms, corridor_id, e.a, e.b) && rng.gen_bool(0.5);
             degree[e.a] += 1;
             degree[e.b] += 1;
             loops += 1;
@@ -436,7 +551,9 @@ fn connect_regions(
         if let Some(i) = edges
             .iter()
             .enumerate()
-            .find(|(i, e)| !selected[*i] && window_allowed(rooms, corridor_id, e.a, e.b))
+            .find(|(i, e)| {
+                !selected[*i] && !is_cc(e) && window_allowed(rooms, corridor_id, e.a, e.b)
+            })
             .map(|(i, _)| i)
         {
             selected[i] = true;
@@ -457,8 +574,16 @@ fn connect_regions(
     for &i in &forced {
         phase[i] = 2;
     }
+    let mut junction_groups: Vec<Vec<(usize, usize)>> = Vec::new();
     for (i, e) in edges.iter().enumerate() {
         if !selected[i] {
+            continue;
+        }
+        if is_cc(e) {
+            // Corridor<->corridor: the shared wall is removed outright
+            // (an open passage — not a door, not a window), so the
+            // type-consistency rule is untouched (Issue #33).
+            junction_groups.push(place_junction(map, e));
             continue;
         }
         let safe: Vec<(usize, usize)> = e
@@ -484,6 +609,95 @@ fn connect_regions(
         );
     }
     repair_pillars(map, &edges, &phase);
+    repair_junction_pillars(map, &mut junction_groups);
+}
+
+/// Open a corridor<->corridor junction (Issue #33): remove the shared
+/// wall over up to two adjacent cells, so the passage keeps the
+/// corridors' width instead of becoming a one-cell choke. A short
+/// overlap with no adjacent pair falls back to a single open cell.
+/// Returns the opened cells (the junction group).
+fn place_junction(map: &mut NobiscuitMap, e: &Connection) -> Vec<(usize, usize)> {
+    let mut cands = e.candidates.clone();
+    cands.sort_unstable();
+    let pair = cands
+        .windows(2)
+        .find(|w| {
+            let (a, b) = (w[0], w[1]);
+            (b.0 == a.0 + 1 && b.1 == a.1) || (b.1 == a.1 + 1 && b.0 == a.0)
+        })
+        .map(|w| (w[0], w[1]));
+    let mut opened = Vec::new();
+    if let Some((a, b)) = pair {
+        for c in [a, b] {
+            if !would_isolate_pillar(map, c.0, c.1) {
+                map.set(c.0, c.1, TILE_EMPTY);
+                opened.push(c);
+            }
+        }
+    }
+    if opened.is_empty() {
+        // Last resort: if every candidate would isolate a pillar, open
+        // the first one anyway — connectivity outranks the pillar, and
+        // the resulting length-1 group is one repair_junction_pillars
+        // cannot shrink (it must keep one open cell). With the >=4-cell
+        // overlap the generators guarantee, a non-isolating candidate
+        // exists in practice; this path is purely defensive.
+        let pick = cands
+            .iter()
+            .copied()
+            .find(|&(x, y)| !would_isolate_pillar(map, x, y))
+            .or_else(|| cands.first().copied());
+        if let Some((x, y)) = pick {
+            map.set(x, y, TILE_EMPTY);
+            opened.push((x, y));
+        }
+    }
+    opened
+}
+
+/// Junction counterpart of `repair_pillars`: if opening a junction left
+/// a wall cell standing alone as a pillar, close one of the junction's
+/// cells back up. A group always keeps at least one open cell, so the
+/// two corridor segments stay connected.
+fn repair_junction_pillars(map: &mut NobiscuitMap, groups: &mut [Vec<(usize, usize)>]) {
+    let width = map.width();
+    let height = map.height();
+    // Scan ALL pillars per pass: an early pillar that no junction can
+    // fix must not stop the pass from reaching a later junction-adjacent
+    // one. Repeat until a full pass makes no progress.
+    for _ in 0..64 {
+        let mut progressed = false;
+        let pillars: Vec<(usize, usize)> = (1..height - 1)
+            .flat_map(|y| (1..width - 1).map(move |x| (x, y)))
+            .filter(|&(x, y)| is_pillar_at(map, x, y))
+            .collect();
+        for (px, py) in pillars {
+            // The snapshot can go stale within a pass: closing a cell
+            // for one pillar may give a later snapshot pillar a solid
+            // neighbour, so it is no longer a pillar. Re-check before
+            // acting, or a junction cell would be closed for nothing.
+            if !is_pillar_at(map, px, py) {
+                continue;
+            }
+            for group in groups.iter_mut() {
+                if group.len() < 2 {
+                    continue;
+                }
+                if let Some(pos) = group.iter().position(|&(x, y)| {
+                    (x as i32 - px as i32).abs() + (y as i32 - py as i32).abs() == 1
+                }) {
+                    let (x, y) = group.remove(pos);
+                    map.set(x, y, TILE_WALL);
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
 }
 
 /// A static solid cell: wall-like tiles that stay solid when doors open.
@@ -696,25 +910,29 @@ fn decorate_walls(map: &mut NobiscuitMap, owner: &[usize], rng: &mut impl Rng) {
     }
 }
 
-/// Full generation: map, rooms (with roles) and the per-cell floor
-/// material implied by the roles. Corridor cells are wood; wall and
-/// opening cells default to wood as well (a door threshold is flooring,
-/// not tatami).
+/// Full generation: map, rooms (with roles), the corridor segments and
+/// the per-cell floor material implied by the roles. Corridor cells are
+/// wood; wall and opening cells default to wood as well (a door
+/// threshold is flooring, not tatami).
 fn generate_maze_full(
     width: usize,
     height: usize,
     rng: &mut impl Rng,
-) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>) {
+) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>, Vec<Room>) {
     assert!(
         width >= 5 && height >= 5 && width % 2 == 1 && height % 2 == 1,
         "maze dimensions must be odd and at least five"
     );
     let mut map = NobiscuitMap::new(width, height);
-    let (mut rooms, corridor) = layout(width, height, rng);
+    let (mut rooms, corridors) = layout(width, height, rng);
     assign_roles(&mut rooms, rng);
-    let corridor_id = corridor.map(|_| rooms.len());
+    let corridor_id = if corridors.is_empty() {
+        None
+    } else {
+        Some(rooms.len())
+    };
     let mut owner = vec![usize::MAX; width * height];
-    for (i, r) in rooms.iter().chain(corridor.iter()).enumerate() {
+    for (i, r) in rooms.iter().chain(corridors.iter()).enumerate() {
         for y in r.y..r.y + r.h {
             for x in r.x..r.x + r.w {
                 debug_assert_eq!(owner[y * width + x], usize::MAX);
@@ -734,14 +952,14 @@ fn generate_maze_full(
             }
         }
     }
-    (map, rooms, kinds)
+    (map, rooms, kinds, corridors)
 }
 
 /// Simple entry point kept for tests and tooling; the game uses
 /// `generate_floor_full` so it also gets rooms and floor materials.
 #[allow(dead_code)]
 pub fn generate_maze(width: usize, height: usize, rng: &mut impl Rng) -> (NobiscuitMap, Vec<Room>) {
-    let (map, rooms, _) = generate_maze_full(width, height, rng);
+    let (map, rooms, _, _) = generate_maze_full(width, height, rng);
     (map, rooms)
 }
 
@@ -1081,9 +1299,30 @@ fn compose_bands(
     bands
 }
 
+/// Segment the interior columns `x0..=x1` of one band into the usual
+/// width band, returned as `(x, interior width)` pairs. Spans narrower
+/// than a normal room (beside a staircase on a small floor) come back
+/// as a single narrow segment.
+fn band_segments(x0: usize, x1: usize, rng: &mut impl Rng) -> Vec<(usize, usize)> {
+    if x1 < x0 {
+        return Vec::new();
+    }
+    let span = x1 - x0 + 1;
+    if span < 3 {
+        return vec![(x0, span)];
+    }
+    let pitches = compose(span + 1, &[4, 5, 6], rng).unwrap_or_else(|| vec![span + 1]);
+    let mut out = Vec::new();
+    let mut cur = x0;
+    for p in pitches {
+        out.push((cur, p - 1));
+        cur += p;
+    }
+    out
+}
+
 /// Fill the interior columns `x0..=x1` of one band with rooms segmented
-/// into the usual width band. Spans narrower than a normal room (beside a
-/// staircase on a small floor) become a single narrow room.
+/// into the usual width band.
 fn segment_rooms(
     x0: usize,
     x1: usize,
@@ -1092,31 +1331,14 @@ fn segment_rooms(
     rooms: &mut Vec<Room>,
     rng: &mut impl Rng,
 ) {
-    if x1 < x0 {
-        return;
-    }
-    let span = x1 - x0 + 1;
-    if span < 3 {
+    for (x, w) in band_segments(x0, x1, rng) {
         rooms.push(Room {
-            x: x0,
+            x,
             y,
-            w: span,
+            w,
             h,
             role: RoomRole::Bedroom,
         });
-        return;
-    }
-    let pitches = compose(span + 1, &[4, 5, 6], rng).unwrap_or_else(|| vec![span + 1]);
-    let mut cur = x0;
-    for p in pitches {
-        rooms.push(Room {
-            x: cur,
-            y,
-            w: p - 1,
-            h,
-            role: RoomRole::Bedroom,
-        });
-        cur += p;
     }
 }
 
@@ -1161,67 +1383,116 @@ fn generate_planned_floor(
     bands: &[BandPlan],
     floor_shafts: &[ShaftOnFloor],
     rng: &mut impl Rng,
-) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>) {
+) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>, Vec<Room>) {
     let mut map = NobiscuitMap::new(width, height);
     let mut rooms: Vec<Room> = Vec::new();
-    let mut corridor: Option<Room> = None;
+
+    // Main corridor span, precomputed so the neighbouring band can be
+    // given a second corridor segment that overlaps it (Issue #33).
+    // Tuple: (band index, segments, first, last, corridor rectangle).
+    let main_span = bands
+        .iter()
+        .position(|b| b.kind == BandKind::Corridor)
+        .map(|bi| {
+            let band = &bands[bi];
+            let segs = band_segments(1, width - 2, rng);
+            let nseg = segs.len();
+            let (first, last) = if nseg >= 3 {
+                let len = (nseg * 2 / 3).max(2).min(nseg - 1);
+                let mut start = rng.gen_range(0..=(nseg - len));
+                let mut end = start + len - 1;
+                let span_len =
+                    |a: usize, b: usize| (a..=b).map(|i| segs[i].1 + 1).sum::<usize>() - 1;
+                while span_len(start, end) < 8 && end - start + 1 < nseg - 1 {
+                    if end + 1 < nseg {
+                        end += 1;
+                    } else if start > 0 {
+                        start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                (start, end)
+            } else {
+                (0, nseg - 1)
+            };
+            let rect = Room {
+                x: segs[first].0,
+                y: band.y,
+                w: segs[last].0 + segs[last].1 - segs[first].0,
+                h: band.h,
+                role: RoomRole::Bedroom,
+            };
+            (bi, segs, first, last, rect)
+        });
+    // Second corridor segment in a Rooms band beside the corridor band.
+    // Same tuple shape as `main_span`.
+    let secondary = main_span.as_ref().and_then(|(bi, _, _, _, rect)| {
+        let mut cand: Vec<usize> = Vec::new();
+        if *bi > 0 {
+            cand.push(bi - 1);
+        }
+        if bi + 1 < bands.len() {
+            cand.push(bi + 1);
+        }
+        cand.shuffle(rng);
+        for b in cand {
+            if bands[b].kind != BandKind::Rooms {
+                continue; // staircase bands stay out of the corridor network
+            }
+            let segs = band_segments(1, width - 2, rng);
+            if let Some((f, l)) = pick_corridor_run(&segs, rect.x, rect.x + rect.w - 1, b == 0, rng)
+            {
+                let srect = Room {
+                    x: segs[f].0,
+                    y: bands[b].y,
+                    w: segs[l].0 + segs[l].1 - segs[f].0,
+                    h: bands[b].h,
+                    role: RoomRole::Bedroom,
+                };
+                return Some((b, segs, f, l, srect));
+            }
+        }
+        None
+    });
+    let mut corridors: Vec<Room> = Vec::new();
+    if let Some((_, _, _, _, rect)) = &main_span {
+        corridors.push(*rect);
+    }
+    if let Some((_, _, _, _, srect)) = &secondary {
+        corridors.push(*srect);
+    }
 
     for (band_idx, band) in bands.iter().enumerate() {
         match band.kind {
-            BandKind::Rooms => {
-                segment_rooms(1, width - 2, band.y, band.h, &mut rooms, rng);
-            }
-            BandKind::Corridor => {
-                let col_pitches =
-                    compose(width - 1, &[4, 5, 6], rng).unwrap_or_else(|| vec![width - 1]);
-                let starts = |pitches: &[usize]| -> Vec<usize> {
-                    let mut out = Vec::with_capacity(pitches.len());
-                    let mut cur = 1usize;
-                    for &p in pitches {
-                        out.push(cur);
-                        cur += p;
-                    }
-                    out
-                };
-                let col_x = starts(&col_pitches);
-                let nseg = col_pitches.len();
-                let (first, last) = if nseg >= 3 {
-                    let len = (nseg * 2 / 3).max(2).min(nseg - 1);
-                    let mut start = rng.gen_range(0..=(nseg - len));
-                    let mut end = start + len - 1;
-                    let span_len =
-                        |a: usize, b: usize| col_pitches[a..=b].iter().sum::<usize>() - 1;
-                    while span_len(start, end) < 8 && end - start + 1 < nseg - 1 {
-                        if end + 1 < nseg {
-                            end += 1;
-                        } else if start > 0 {
-                            start -= 1;
-                        } else {
-                            break;
+            BandKind::Rooms => match &secondary {
+                Some((sb, segs, f, l, _)) if band_idx == *sb => {
+                    for (i, &(x, w)) in segs.iter().enumerate() {
+                        if (*f..=*l).contains(&i) {
+                            continue;
                         }
-                    }
-                    (start, end)
-                } else {
-                    (0, nseg - 1)
-                };
-                for (seg, &pitch_w) in col_pitches.iter().enumerate() {
-                    if seg == first {
-                        let w: usize = col_pitches[first..=last].iter().sum::<usize>() - 1;
-                        corridor = Some(Room {
-                            x: col_x[first],
+                        rooms.push(Room {
+                            x,
                             y: band.y,
                             w,
                             h: band.h,
                             role: RoomRole::Bedroom,
                         });
                     }
-                    if (first..=last).contains(&seg) {
+                }
+                _ => segment_rooms(1, width - 2, band.y, band.h, &mut rooms, rng),
+            },
+            BandKind::Corridor => {
+                let (_, segs, first, last, _) =
+                    main_span.as_ref().expect("corridor band has a span");
+                for (i, &(x, w)) in segs.iter().enumerate() {
+                    if (*first..=*last).contains(&i) {
                         continue;
                     }
                     rooms.push(Room {
-                        x: col_x[seg],
+                        x,
                         y: band.y,
-                        w: pitch_w - 1,
+                        w,
                         h: band.h,
                         role: RoomRole::Bedroom,
                     });
@@ -1244,9 +1515,13 @@ fn generate_planned_floor(
     }
 
     assign_roles(&mut rooms, rng);
-    let corridor_id = corridor.map(|_| rooms.len());
+    let corridor_id = if corridors.is_empty() {
+        None
+    } else {
+        Some(rooms.len())
+    };
     let mut owner = vec![usize::MAX; width * height];
-    for (i, r) in rooms.iter().chain(corridor.iter()).enumerate() {
+    for (i, r) in rooms.iter().chain(corridors.iter()).enumerate() {
         for y in r.y..r.y + r.h {
             for x in r.x..r.x + r.w {
                 owner[y * width + x] = i;
@@ -1292,7 +1567,7 @@ fn generate_planned_floor(
             }
         }
     }
-    (map, rooms, kinds)
+    (map, rooms, kinds, corridors)
 }
 
 /// Build the goal floor for the top level around its boundary staircase:
@@ -1424,7 +1699,7 @@ pub fn generate_floor_full(
     }
     let floor_shafts = plan.shafts_for_floor(floor_index);
     for _attempt in 0..100 {
-        let (map, rooms, kinds) =
+        let (map, rooms, kinds, _) =
             generate_planned_floor(width, height, &plan.bands, &floor_shafts, rng);
         if verify_connectivity(&map, width, height) {
             return (map, rooms, kinds, floor_shafts);
@@ -1601,7 +1876,7 @@ mod tests {
         for seed in 0..60u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             for &(w, h) in &[(31, 25), (61, 45)] {
-                let (_, rooms, kinds) = generate_maze_full(w, h, &mut rng);
+                let (_, rooms, kinds, _) = generate_maze_full(w, h, &mut rng);
                 let count = |role: RoomRole| rooms.iter().filter(|r| r.role == role).count();
                 assert_eq!(count(RoomRole::Genkan), 1, "seed={seed} {w}x{h}");
                 assert_eq!(count(RoomRole::Living), 1, "seed={seed} {w}x{h}");
@@ -1658,5 +1933,156 @@ mod tests {
         assert!(!window_allowed(&rooms, None, 0, 1));
         assert!(window_allowed(&rooms, Some(hall), 4, hall));
         assert!(!window_allowed(&rooms, Some(hall), 3, hall));
+    }
+
+    /// Count corridor<->corridor junction cells (Issue #33): EMPTY cells
+    /// on a wall line (owned by no region) with two DIFFERENT corridor
+    /// regions on opposite sides. Junction cells are open passages —
+    /// never door or window tiles.
+    fn count_junction_cells(
+        map: &NobiscuitMap,
+        rooms: &[Room],
+        corridors: &[Room],
+        width: usize,
+        height: usize,
+    ) -> usize {
+        let mut owner = vec![usize::MAX; width * height];
+        for (i, r) in rooms.iter().chain(corridors.iter()).enumerate() {
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    owner[y * width + x] = i;
+                }
+            }
+        }
+        let base = rooms.len();
+        let mut count = 0;
+        for y in 1..height - 1 {
+            for x in 1..width - 1 {
+                if map.get(x as i32, y as i32) != Some(TILE_EMPTY) {
+                    continue;
+                }
+                if owner[y * width + x] != usize::MAX {
+                    continue; // region interior, not a wall-line cell
+                }
+                let (n, s) = (owner[(y - 1) * width + x], owner[(y + 1) * width + x]);
+                let (e, w) = (owner[y * width + x + 1], owner[y * width + x - 1]);
+                let is_corr = |v: usize| v != usize::MAX && v >= base;
+                if (is_corr(n) && is_corr(s) && n != s) || (is_corr(e) && is_corr(w) && e != w) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// No door or window tile may sit between corridor space on both
+    /// sides: corridor segments connect only through open junctions
+    /// (Issue #33), and doors/windows keep their own type-consistent
+    /// pairings. Deliberately stricter than `count_junction_cells`:
+    /// there the two sides must be DIFFERENT segments by definition,
+    /// here a typed opening with corridor on both sides is forbidden
+    /// even for the same segment.
+    fn assert_no_typed_opening_between_corridors(
+        map: &NobiscuitMap,
+        rooms: &[Room],
+        corridors: &[Room],
+        width: usize,
+        height: usize,
+    ) {
+        let mut owner = vec![usize::MAX; width * height];
+        for (i, r) in rooms.iter().chain(corridors.iter()).enumerate() {
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    owner[y * width + x] = i;
+                }
+            }
+        }
+        let base = rooms.len();
+        let is_corr = |v: usize| v != usize::MAX && v >= base;
+        for y in 1..height - 1 {
+            for x in 1..width - 1 {
+                if !is_opening_tile(map.get(x as i32, y as i32)) {
+                    continue;
+                }
+                let (n, s) = (owner[(y - 1) * width + x], owner[(y + 1) * width + x]);
+                let (e, w) = (owner[y * width + x + 1], owner[y * width + x - 1]);
+                assert!(
+                    !(is_corr(n) && is_corr(s)) && !(is_corr(e) && is_corr(w)),
+                    "typed opening between corridors at {x},{y}"
+                );
+            }
+        }
+    }
+
+    /// Issue #33 oracle: corridor<->corridor direct junctions actually
+    /// occur across seeds and sizes (counted structurally, not by
+    /// screenshot), each junction is a 1–2 cell open passage, typed
+    /// openings never join corridors, and floors stay connected.
+    /// Measured rates when this oracle was written: legacy path 60/60
+    /// floors at every size; planned path 50/60 (31x25), 58/60 (61x45),
+    /// 60/60 (121x91). Thresholds keep a wide margin under both.
+    #[test]
+    fn corridor_junctions_form_a_network() {
+        for &(w, h) in &[(25usize, 19usize), (31, 25), (61, 45), (121, 91)] {
+            let (mut floors, mut with_j, mut cells) = (0, 0, 0);
+            for seed in 0..60u64 {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let (map, rooms, _, corridors) = generate_maze_full(w, h, &mut rng);
+                floors += 1;
+                let j = count_junction_cells(&map, &rooms, &corridors, w, h);
+                assert!(
+                    j <= 2,
+                    "junction wider than 2 cells: {j} seed={seed} {w}x{h}"
+                );
+                if j > 0 {
+                    with_j += 1;
+                }
+                cells += j;
+                assert_no_typed_opening_between_corridors(&map, &rooms, &corridors, w, h);
+                assert!(verify_connectivity(&map, w, h), "seed={seed} {w}x{h}");
+            }
+            assert!(
+                with_j * 10 >= floors * 9,
+                "legacy {w}x{h}: junctions on only {with_j}/{floors} floors"
+            );
+            assert!(
+                cells >= with_j,
+                "legacy {w}x{h}: junction without open cells"
+            );
+        }
+        for &(w, h) in &[(31usize, 25usize), (61, 45), (121, 91)] {
+            let (mut floors, mut with_j) = (0, 0);
+            for seed in 0..30u64 {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let plan = WorldPlan::new(w, h, 3, &mut rng);
+                for floor in 0..2 {
+                    let (map, rooms, _, corridors) = generate_planned_floor(
+                        w,
+                        h,
+                        &plan.bands,
+                        &plan.shafts_for_floor(floor),
+                        &mut rng,
+                    );
+                    floors += 1;
+                    let j = count_junction_cells(&map, &rooms, &corridors, w, h);
+                    assert!(
+                        j <= 2,
+                        "junction wider than 2 cells: {j} seed={seed} {w}x{h}"
+                    );
+                    if j > 0 {
+                        with_j += 1;
+                    }
+                    assert_no_typed_opening_between_corridors(&map, &rooms, &corridors, w, h);
+                    assert!(
+                        verify_connectivity(&map, w, h),
+                        "seed={seed} {w}x{h} floor={floor}"
+                    );
+                }
+            }
+            assert!(
+                with_j * 4 >= floors * 3,
+                "planned {w}x{h}: junctions on only {with_j}/{floors} floors"
+            );
+        }
     }
 }

@@ -7,6 +7,17 @@ All notable changes to nobiscuit are documented in this file. The format is base
 ## [Unreleased]
 
 ### Changed
+- Corridors now form a network instead of a single straight strip (#33):
+  a floor can reserve a second corridor segment in a band beside the main
+  corridor, overlapping its x-range, and the two segments join DIRECTLY
+  through their shared wall — the wall is removed over up to two cells as
+  an open passage, with no door and no window, so the type-consistency
+  rule (door<->door, window<->window, stairs<->stairs) is untouched.
+  Corridors bend and branch instead of only meeting through rooms.
+  Junctions occur on at least 90% of floors on the tooling generation
+  path and at least 75% of planned floors at 31x25 and up (structurally
+  counted in tests, not by screenshot). Staircase bands stay out of the
+  corridor network except for their entry openings.
 - Stairs are real staircases, not touch-to-teleport tiles (#30): each floor
   boundary gets one stairwell — a straight run of landing + steps + landing,
   two rows wide — reserved at the identical (x, y, direction) on both floors.

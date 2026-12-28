@@ -140,9 +140,21 @@ fn links(m: &NobiscuitMap) -> Vec<(usize, usize, u8, usize, usize)> {
 #[test]
 fn shared_wall_has_at_most_one_opening() {
     samples(|m, _, seed, w, h| {
+        let l = labels(m, false);
         let mut seen = HashSet::new();
-        for (a, b, _, _, _) in links(m) {
-            assert!(seen.insert((a, b)), "duplicate opening seed={seed} {w}x{h}");
+        for (a, b, _, x, y) in links(m) {
+            // Issue #33: a room may open onto two different corridor
+            // segments of the same hall network through two different
+            // walls (the segments share one label once joined). The
+            // invariant is per shared wall line, not per label pair.
+            let north_south = l[(y - 1) * w + x] != usize::MAX
+                && l[(y + 1) * w + x] != usize::MAX
+                && l[(y - 1) * w + x] != l[(y + 1) * w + x];
+            let line = if north_south { (0, y) } else { (1, x) };
+            assert!(
+                seen.insert((a, b, line)),
+                "duplicate opening on one wall seed={seed} {w}x{h}"
+            );
         }
     });
 }
@@ -202,7 +214,7 @@ fn window_routes_exist_across_seeds() {
     );
 }
 #[test]
-fn corridor_is_width_two_with_doors_each_side() {
+fn main_corridor_is_width_two_with_network_entrances_each_side() {
     samples(|m, r, seed, w, h| {
         if w.min(h) < 13 || w.max(h) < 15 {
             return;
@@ -217,13 +229,46 @@ fn corridor_is_width_two_with_doors_each_side() {
             .collect();
         assert!(!hall.is_empty(), "no corridor seed={seed} {w}x{h}");
         let hall_id = l[hall[0].1 * w + hall[0].0];
-        let x0 = hall.iter().map(|p| p.0).min().unwrap();
-        let x1 = hall.iter().map(|p| p.0).max().unwrap();
-        let y0 = hall.iter().map(|p| p.1).min().unwrap();
-        let y1 = hall.iter().map(|p| p.1).max().unwrap();
+        // Issue #33: the hall label is the whole corridor NETWORK (the
+        // main corridor plus any directly joined branch segments), so
+        // locate the main corridor inside it: the longest run of cells
+        // that is hall on two adjacent rows over the same x-interval.
+        let hall_set: HashSet<(usize, usize)> = hall.iter().copied().collect();
+        let mut main_run: Option<(usize, usize, usize)> = None; // (y0, x0, x1)
+        for y in 0..h - 1 {
+            let mut x = 0;
+            while x < w {
+                if hall_set.contains(&(x, y)) && hall_set.contains(&(x, y + 1)) {
+                    let start = x;
+                    while x < w && hall_set.contains(&(x, y)) && hall_set.contains(&(x, y + 1)) {
+                        x += 1;
+                    }
+                    // The main corridor is exactly 2 rows high: the wall
+                    // rows just outside the run hold at most the 2
+                    // junction cells where a branch segment joins
+                    // (Issue #33). A branch segment's own rows are 3-4
+                    // high, so its sub-runs fail this check.
+                    let outside = |yy: usize, a: usize, b: usize| {
+                        (a..=b).filter(|&xx| hall_set.contains(&(xx, yy))).count()
+                    };
+                    let above_ok = y == 0 || outside(y - 1, start, x - 1) <= 2;
+                    let below_ok = y + 2 >= h || outside(y + 2, start, x - 1) <= 2;
+                    let cand = (y, start, x - 1);
+                    if above_ok
+                        && below_ok
+                        && main_run.is_none_or(|(_, a, b)| cand.2 - cand.1 > b - a)
+                    {
+                        main_run = Some(cand);
+                    }
+                } else {
+                    x += 1;
+                }
+            }
+        }
+        let (y0, x0, x1) = main_run.expect("no 2-high corridor run");
+        let y1 = y0 + 1;
         // Issue #4 corridor width is 1-2: the reserved band is 2 cells
         // high and a long run, but it no longer spans wall to wall.
-        assert_eq!(y1 - y0, 1, "corridor not 2 high seed={seed} {w}x{h}");
         let min_len = if w >= 19 { 8 } else { 7 };
         assert!(
             x1 - x0 + 1 >= min_len,
@@ -233,8 +278,14 @@ fn corridor_is_width_two_with_doors_each_side() {
             x0 > 1 || x1 < w - 2,
             "corridor still spans wall to wall seed={seed} {w}x{h}"
         );
+        // Entrances per side: rooms on that side of the main corridor
+        // holding a door anywhere onto the corridor network, plus the
+        // open junction itself when a branch segment joins through that
+        // side's wall (Issue #33: rooms beyond the junction reach the
+        // main corridor through the branch, so a side's doors are no
+        // longer all on the main corridor's own wall).
         let mut sides = [HashSet::new(), HashSet::new()];
-        for (a, b, t, _, y) in links(m) {
+        for (a, b, t, _, _) in links(m) {
             if !door(t) || (a != hall_id && b != hall_id) {
                 continue;
             }
@@ -242,10 +293,19 @@ fn corridor_is_width_two_with_doors_each_side() {
             if !ids.contains(&room) {
                 continue;
             }
-            if y + 1 == y0 {
+            let rect = r.iter().find(|rr| l[rr.y * w + rr.x] == room).unwrap();
+            if rect.y + rect.h - 1 < y0 {
                 sides[0].insert(room);
-            } else if y == y1 + 1 {
+            } else if rect.y > y1 {
                 sides[1].insert(room);
+            }
+        }
+        for x in x0..=x1 {
+            if y0 >= 1 && l[(y0 - 1) * w + x] == hall_id {
+                sides[0].insert(usize::MAX); // north junction
+            }
+            if l[(y1 + 1) * w + x] == hall_id {
+                sides[1].insert(usize::MAX); // south junction
             }
         }
         assert!(
