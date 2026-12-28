@@ -87,7 +87,7 @@ pub const BISCUIT_HUNGER_RESTORE: f64 = 0.30;
 /// capped at the old flat density of 1/3 of empty cells (Issue #42).
 /// The square root makes the world total taper as worlds grow: seed 42
 /// totals go from 85 / 274 / 1,531 / 6,637 / 23,734 (flat 1/3) to
-/// 74 / 189 / 622 / 1,687 / 4,027 across the spins tiers, while small
+/// 74 / 187 / 623 / 1,716 / 4,039 across the spins tiers, while small
 /// floors keep nearly their old liveliness.
 pub const BISCUIT_COUNT_FACTOR: f64 = 4.5;
 /// A floor always holds at least this many biscuits (Issue #42).

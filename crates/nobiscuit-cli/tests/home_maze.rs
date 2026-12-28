@@ -384,6 +384,208 @@ fn world_items_and_stairs_reachable() {
         }
     }
 }
+fn same_floor(a: &NobiscuitMap, b: &NobiscuitMap) -> bool {
+    a.width() == b.width()
+        && a.height() == b.height()
+        && (0..a.height())
+            .all(|y| (0..a.width()).all(|x| a.get(x as i32, y as i32) == b.get(x as i32, y as i32)))
+}
+
+/// Issue #45 pinned encounter: seed 3 at 31x25 grows TWO staircases
+/// on boundary 0. Every shaft of the cluster has an identical
+/// footprint on the upper floor and is traversable both ways through
+/// the real movement resolution.
+#[test]
+fn anomaly_multi_shaft_boundary_round_trips() {
+    let mut world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(3));
+    let lower: Vec<maze::Shaft> = world.floors[0]
+        .shafts
+        .iter()
+        .filter(|s| s.end == maze::StairEnd::Lower)
+        .map(|s| s.shaft)
+        .collect();
+    assert!(
+        lower.len() >= 2,
+        "seed 3 boundary 0 should carry a staircase cluster: {lower:?}"
+    );
+    let upper: Vec<maze::Shaft> = world.floors[1]
+        .shafts
+        .iter()
+        .filter(|s| s.end == maze::StairEnd::Upper)
+        .map(|s| s.shaft)
+        .collect();
+    assert_eq!(lower, upper, "cluster footprints differ across floors");
+    for s in &lower {
+        // Same walk as `stair_round_trip_via_resolve_move`, per shaft:
+        // entry room cell -> foot opening -> steps -> top opening ->
+        // exit room cell on the upper floor, and straight back.
+        let d = s.dir;
+        let y = s.y as i32;
+        let entry = (s.foot_col() as i32 - 2 * d, y);
+        let exit = (s.top_col() as i32 + 2 * d, y);
+        let mut pos = (0usize, entry.0, entry.1);
+        let mut transitions = 0;
+        for _ in 0..s.len + 8 {
+            if pos == (1, exit.0, exit.1) {
+                break;
+            }
+            world.current_floor = pos.0;
+            let next = world
+                .resolve_move(pos.1, pos.2, d, 0)
+                .expect("ascent blocked on a cluster staircase");
+            if next.0 != pos.0 {
+                transitions += 1;
+            }
+            pos = next;
+        }
+        assert_eq!(
+            pos,
+            (1, exit.0, exit.1),
+            "shaft {s:?} did not arrive at the upper exit"
+        );
+        for _ in 0..s.len + 8 {
+            if pos == (0, entry.0, entry.1) {
+                break;
+            }
+            world.current_floor = pos.0;
+            let next = world
+                .resolve_move(pos.1, pos.2, -d, 0)
+                .expect("descent blocked on a cluster staircase");
+            if next.0 != pos.0 {
+                transitions += 1;
+            }
+            pos = next;
+        }
+        assert_eq!(
+            pos,
+            (0, entry.0, entry.1),
+            "shaft {s:?} round trip did not return to start"
+        );
+        assert_eq!(
+            transitions, 2,
+            "shaft {s:?} round trip must cross floors exactly twice"
+        );
+    }
+}
+
+/// Issue #45 pinned encounters on the game's own generation path:
+/// seed 1 floor 0 grows a door zone, seed 46 floor 0 a window run.
+/// The annotated replication consumes the rng exactly as `World::new`
+/// does for floor 0, so its map must equal the real World floor cell
+/// for cell — the anomalies verified here are the ones in the game.
+#[test]
+fn anomaly_pinned_encounters_match_world_floors() {
+    let owner_of = |rooms: &[maze::Room], corridors: &[maze::Room]| {
+        let mut owner = vec![usize::MAX; 31 * 25];
+        for (i, r) in rooms.iter().chain(corridors.iter()).enumerate() {
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    owner[y * 31 + x] = i;
+                }
+            }
+        }
+        owner
+    };
+    let is_door = |t: Option<TileType>| {
+        matches!(
+            t,
+            Some(TILE_DOOR_FUSUMA)
+                | Some(TILE_DOOR_KITCHEN)
+                | Some(TILE_DOOR_TOILET)
+                | Some(TILE_DOOR_GENKAN)
+        )
+    };
+    // Door zone, seed 1.
+    let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(1));
+    let mut rng = StdRng::seed_from_u64(1);
+    let plan = maze::WorldPlan::new(31, 25, 3, &mut rng);
+    let (map, rooms, _, corridors, report) = maze::generate_planned_floor_annotated(
+        31,
+        25,
+        &plan.bands,
+        &plan.shafts_for_floor(0),
+        &mut rng,
+    );
+    assert!(
+        same_floor(&map, &world.floors[0].map),
+        "seed 1 replication diverged from World::new"
+    );
+    let zone = report.door_zone.expect("seed 1 floor 0 grows a door zone");
+    assert_eq!(
+        zone,
+        vec![0, 3, 4, 6, 30],
+        "seed 1 door zone regions moved (the zone straddles the seam: \
+         region 0 at the west edge, 3/4/6 at the east, 30 the corridor)"
+    );
+    let owner = owner_of(&rooms, &corridors);
+    let mut zone_doors = 0;
+    for y in 1..24usize {
+        for x in 1..30usize {
+            let t = world.floors[0].map.get(x as i32, y as i32);
+            if !is_door(t) && t != Some(TILE_WINDOW_PASS) {
+                continue;
+            }
+            for (a, b) in [
+                (owner[(y - 1) * 31 + x], owner[(y + 1) * 31 + x]),
+                (owner[y * 31 + x - 1], owner[y * 31 + x + 1]),
+            ] {
+                if a != usize::MAX
+                    && b != usize::MAX
+                    && a != b
+                    && zone.contains(&a)
+                    && zone.contains(&b)
+                {
+                    assert!(
+                        is_door(t),
+                        "non-door opening inside the door zone at ({x},{y}): {t:?}"
+                    );
+                    zone_doors += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        zone_doors >= 3,
+        "door zone carries only {zone_doors} doors in the real World floor"
+    );
+    // Window run, seed 46.
+    let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(46));
+    let mut rng = StdRng::seed_from_u64(46);
+    let plan = maze::WorldPlan::new(31, 25, 3, &mut rng);
+    let (map, rooms, _, corridors, report) = maze::generate_planned_floor_annotated(
+        31,
+        25,
+        &plan.bands,
+        &plan.shafts_for_floor(0),
+        &mut rng,
+    );
+    assert!(
+        same_floor(&map, &world.floors[0].map),
+        "seed 46 replication diverged from World::new"
+    );
+    let run = report
+        .window_run
+        .expect("seed 46 floor 0 grows a window run");
+    assert!(
+        run.horizontal && run.line == 16,
+        "pinned window run moved: {run:?}"
+    );
+    let owner = owner_of(&rooms, &corridors);
+    let mut windows = 0;
+    for x in 1..30usize {
+        if world.floors[0].map.get(x as i32, 16) == Some(TILE_WINDOW_PASS) {
+            let (n, s) = (owner[15 * 31 + x], owner[17 * 31 + x]);
+            if n != usize::MAX && s != usize::MAX && n != s {
+                windows += 1;
+            }
+        }
+    }
+    assert!(
+        windows >= 3,
+        "only {windows} windows survive on the run line in the real World floor"
+    );
+}
+
 #[test]
 fn seam_pairs_are_consistent_and_each_axis_crosses() {
     // Issue #44 replaces `outer_ring_is_sealed`: generated floors no
@@ -1408,13 +1610,17 @@ fn biscuit_totals_taper_with_world_size() {
     // decoration scans now cover the ring lines), moving placement
     // and later floors' layouts. The smaller tiers' totals coincide
     // with the old ones; their maps are not bit-identical.
+    // Re-measured again for Issue #45: the anomaly rolls (per-boundary
+    // in WorldPlan, per-floor in connect_regions) shift the rng stream
+    // once more, so spins=5 drops by 2 and the two largest tiers rise
+    // by 28 / 10; the other tiers coincide with the #44 values.
     let tiers: [(u32, usize, usize); 6] = [
         (1, 5, 5),
         (3, 85, 74),
-        (5, 200, 189),
+        (5, 200, 187),
         (8, 600, 623),
-        (11, 1600, 1688),
-        (16, 3700, 4029),
+        (11, 1600, 1716),
+        (16, 3700, 4039),
     ];
     let mut densities: Vec<f64> = Vec::new();
     for (spins, guideline, exact) in tiers {

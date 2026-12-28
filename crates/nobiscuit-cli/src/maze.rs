@@ -14,6 +14,50 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 const PLAYER_START: (usize, usize) = (1, 1);
 const DIRS4: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
+/// Issue #45: anomaly rates. Most floors are ordinary houses; once in
+/// a while a floor or boundary breaks the pattern — several staircases
+/// on one boundary, a zone where every opening is a door, a partition
+/// run of pass-through windows. The rates are per boundary (stairs) and
+/// per floor (door zone / window run), so roughly 15% of floors touch
+/// some anomaly. Placement is position-independent by construction
+/// (uniform random anchors/lines/shaft slack), so an anomaly never
+/// reveals where on the floor it happened.
+pub const ANOMALY_STAIRS_CHANCE: f64 = 0.04;
+pub const ANOMALY_DOOR_ZONE_CHANCE: f64 = 0.05;
+pub const ANOMALY_WINDOW_RUN_CHANCE: f64 = 0.05;
+/// Most staircases an anomaly boundary can grow (Issue #45).
+pub const ANOMALY_STAIRS_MAX: usize = 4;
+/// A door zone needs at least this many regions (anchor + neighbours)
+/// and this many still-unopened internal pairs to be worth forcing.
+const DOOR_ZONE_MIN_REGIONS: usize = 4;
+const DOOR_ZONE_MIN_EDGES: usize = 3;
+/// A window run needs at least this many window-eligible pairs along
+/// one wall line (Issue #45).
+const WINDOW_RUN_MIN_OPENINGS: usize = 4;
+
+/// What the anomaly rolls did to one floor (Issue #45), reported by
+/// `connect_regions` so tests can pin the distribution instead of
+/// guessing from screenshots.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnomalyReport {
+    /// Region ids of the door zone (anchor + its wall neighbours),
+    /// sorted. Every opening placed between two zone regions is a door.
+    pub door_zone: Option<Vec<usize>>,
+    /// The window run placed on this floor, if any.
+    pub window_run: Option<WindowRun>,
+}
+
+/// A run of pass-through windows along one straight wall line
+/// (Issue #45): `line` is the wall row (horizontal) or column
+/// (vertical) the windows sit on, `openings` how many pairs were
+/// opened as windows along it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowRun {
+    pub horizontal: bool,
+    pub line: usize,
+    pub openings: usize,
+}
+
 /// What a room is for. Assigned once per floor after the plan is laid out;
 /// door types and floor materials are derived from the roles on both sides
 /// of an opening, never from room area (Issue #38, replacing the #35 rule
@@ -435,7 +479,7 @@ fn connect_regions(
     owner: &[usize],
     corridor_id: Option<usize>,
     rng: &mut impl Rng,
-) {
+) -> AnomalyReport {
     let width = map.width();
     let height = map.height();
     let mut pairs: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
@@ -594,6 +638,147 @@ fn connect_regions(
         }
     }
 
+    // Anomalies (Issue #45): rolled per floor, after the tree (so every
+    // region keeps its door entrance) and before the loop passes, so
+    // they never consume the loop budget. They keep placement phase 0
+    // (like tree edges): the pillar repair may relocate an anomaly
+    // opening within its pair but never remove it, so a rolled anomaly
+    // cannot be repaired away. Anchors and lines are drawn uniformly,
+    // never from position, so an anomaly cannot act as a landmark.
+    let mut door_zone: HashSet<usize> = HashSet::new();
+    let mut door_zone_edges: HashSet<usize> = HashSet::new();
+    if rng.gen_bool(ANOMALY_DOOR_ZONE_CHANCE) {
+        // ドアだらけ: pick an anchor region uniformly; the zone is the
+        // anchor plus every region sharing a wall with it. Every
+        // still-unopened pair inside the zone is opened as a door, so
+        // the zone's walls carry door after door and no window is ever
+        // mixed in. The loop passes refuse edges touching the zone,
+        // and the forced window below does too unless no other pair
+        // can carry its guarantee.
+        let mut anchors: Vec<usize> = (0..region_count).collect();
+        anchors.shuffle(rng);
+        for anchor in anchors {
+            let mut zone: HashSet<usize> = HashSet::from([anchor]);
+            for e in &edges {
+                if e.a == anchor {
+                    zone.insert(e.b);
+                }
+                if e.b == anchor {
+                    zone.insert(e.a);
+                }
+            }
+            if zone.len() < DOOR_ZONE_MIN_REGIONS {
+                continue;
+            }
+            let internal: Vec<usize> = (0..edges.len())
+                .filter(|&i| {
+                    !selected[i]
+                        && edges[i].a != edges[i].b
+                        && !is_cc(&edges[i])
+                        && zone.contains(&edges[i].a)
+                        && zone.contains(&edges[i].b)
+                })
+                .collect();
+            if internal.len() < DOOR_ZONE_MIN_EDGES {
+                continue;
+            }
+            for &i in &internal {
+                selected[i] = true;
+                is_window[i] = false;
+                degree[edges[i].a] += 1;
+                degree[edges[i].b] += 1;
+                door_zone_edges.insert(i);
+            }
+            door_zone = zone;
+            break;
+        }
+    }
+    let touches_door_zone = |e: &Connection| {
+        !door_zone.is_empty() && (door_zone.contains(&e.a) || door_zone.contains(&e.b))
+    };
+    // 窓だらけ: pick a straight interior wall line (a wall row or
+    // column) carrying enough still-unopened window-eligible pairs and
+    // open them all as windows along it, so the partition reads as one
+    // long run of windows with jambs between them. Placement is
+    // restricted to candidates on the line (see the placement phase).
+    let mut window_run: Option<WindowRun> = None;
+    let mut run_restrict: HashMap<usize, (bool, usize)> = HashMap::new();
+    if rng.gen_bool(ANOMALY_WINDOW_RUN_CHANCE) {
+        // A candidate cell sits on a horizontal wall line only when
+        // the pair's regions are north/south of it, and on a vertical
+        // line only when they are east/west: a pair can border its
+        // neighbour along either orientation, and matching on the
+        // coordinate alone would mix the two (an east/west pair has
+        // candidates at many rows, but only one column is its wall).
+        let on_line = |e: &Connection, horizontal: bool, line: usize| {
+            e.candidates.iter().any(|&(cx, cy)| {
+                if horizontal {
+                    cy == line
+                        && cy >= 1
+                        && cy + 1 < height
+                        && owner[(cy - 1) * width + cx] != usize::MAX
+                        && owner[(cy + 1) * width + cx] != usize::MAX
+                } else {
+                    cx == line
+                        && cx >= 1
+                        && cx + 1 < width
+                        && owner[cy * width + cx - 1] != usize::MAX
+                        && owner[cy * width + cx + 1] != usize::MAX
+                }
+            })
+        };
+        let line_edges = |horizontal: bool, line: usize| -> Vec<usize> {
+            (0..edges.len())
+                .filter(|&i| {
+                    let e = &edges[i];
+                    !selected[i]
+                        && e.a != e.b
+                        && !is_cc(e)
+                        && !touches_door_zone(e)
+                        && window_allowed(rooms, corridor_id, e.a, e.b)
+                        && on_line(e, horizontal, line)
+                })
+                .collect()
+        };
+        let mut lines: Vec<(bool, usize, Vec<usize>)> = Vec::new();
+        for y in 1..height - 1 {
+            let es = line_edges(true, y);
+            if es.len() >= WINDOW_RUN_MIN_OPENINGS {
+                lines.push((true, y, es));
+            }
+        }
+        for x in 1..width - 1 {
+            let es = line_edges(false, x);
+            if es.len() >= WINDOW_RUN_MIN_OPENINGS {
+                lines.push((false, x, es));
+            }
+        }
+        if let Some((horizontal, line, es)) = lines.choose(rng).cloned() {
+            for &i in &es {
+                selected[i] = true;
+                is_window[i] = true;
+                degree[edges[i].a] += 1;
+                degree[edges[i].b] += 1;
+                run_restrict.insert(i, (horizontal, line));
+            }
+            window_run = Some(WindowRun {
+                horizontal,
+                line,
+                openings: es.len(),
+            });
+        }
+    }
+    let report = AnomalyReport {
+        door_zone: if door_zone.is_empty() {
+            None
+        } else {
+            let mut ids: Vec<usize> = door_zone.iter().copied().collect();
+            ids.sort_unstable();
+            Some(ids)
+        },
+        window_run,
+    };
+
     // Extra loops: rooms left as dead ends (a single door) get a second
     // opening first; only then are remaining pairs filled in, up to about
     // 30% of the leftover pairs. Loop edges between living/bedroom space
@@ -618,6 +803,7 @@ fn connect_regions(
             // flagged as one — the guarantees below count flags.
             is_window[i] = e.a != e.b
                 && !is_cc(e)
+                && !touches_door_zone(e)
                 && window_allowed(rooms, corridor_id, e.a, e.b)
                 && rng.gen_bool(0.5);
             degree[e.a] += 1;
@@ -630,39 +816,76 @@ fn connect_regions(
     // its opening is plain interior, so it can neither satisfy nor
     // fulfil the room-to-room door guarantee below.
     let is_room_pair = |e: &Connection| e.a != e.b && e.a < rooms.len() && e.b < rooms.len();
+    // The guarantees below count only pairs with an INTERIOR wall: a
+    // room pair joined solely across the seam (the westmost and
+    // eastmost rooms of one band, say) can satisfy the letter of the
+    // guarantee with a seam door while the floor's flat projection has
+    // no room-to-room door at all. Interior pairs are preferred at
+    // every step; the seam-only forms remain as fallbacks for floors
+    // where no interior pair exists.
+    let is_interior_pair = |e: &Connection| is_room_pair(e) && !e.candidates.is_empty();
     // Keep at least one direct room-to-room door and, where an eligible
     // pair exists, at least one room-to-room window route.
     let mut forced: Vec<usize> = Vec::new();
     if !edges
         .iter()
         .enumerate()
-        .any(|(i, e)| selected[i] && !is_window[i] && is_room_pair(e))
+        .any(|(i, e)| selected[i] && !is_window[i] && is_interior_pair(e))
     {
         if let Some(i) = edges
             .iter()
             .enumerate()
-            .find(|(i, e)| !selected[*i] && is_room_pair(e))
+            .find(|(i, e)| !selected[*i] && is_interior_pair(e))
             .map(|(i, _)| i)
+            .or_else(|| {
+                edges
+                    .iter()
+                    .enumerate()
+                    .find(|(i, e)| !selected[*i] && is_room_pair(e))
+                    .map(|(i, _)| i)
+            })
         {
             selected[i] = true;
             forced.push(i);
         }
+        // If no unopened room pair exists, the selected set already
+        // decides the floor's room-pair doors: tree and zone room-pair
+        // edges are always doors (a tree room-pair edge may be
+        // seam-only, which is why the check above counts interior
+        // pairs). A demote-a-window rescue for the residual case was
+        // removed in review: instrumented sweeps over thousands of
+        // floors never reached it, and untested guarantee code is
+        // worse than the empirical result — the interior-door test
+        // sweeps pin the outcome instead.
     }
     if !edges
         .iter()
         .enumerate()
-        .any(|(i, _)| selected[i] && is_window[i])
+        .any(|(i, e)| selected[i] && is_window[i] && !e.candidates.is_empty())
     {
-        if let Some(i) = edges
-            .iter()
-            .enumerate()
-            .find(|(i, e)| {
-                !selected[*i]
-                    && e.a != e.b
-                    && !is_cc(e)
-                    && window_allowed(rooms, corridor_id, e.a, e.b)
-            })
-            .map(|(i, _)| i)
+        // Prefer a pair that does not touch the door zone (Issue #45:
+        // no window opens into the zone) and shares an interior wall
+        // (a seam-only window pair does not make a window route in the
+        // flat projection); fall back step by step so the route
+        // guarantee still holds on cramped floors.
+        let find_window = |allow_zone: bool, interior_only: bool| {
+            edges
+                .iter()
+                .enumerate()
+                .find(|(i, e)| {
+                    !selected[*i]
+                        && e.a != e.b
+                        && !is_cc(e)
+                        && (allow_zone || !touches_door_zone(e))
+                        && (!interior_only || !e.candidates.is_empty())
+                        && window_allowed(rooms, corridor_id, e.a, e.b)
+                })
+                .map(|(i, _)| i)
+        };
+        if let Some(i) = find_window(false, true)
+            .or_else(|| find_window(true, true))
+            .or_else(|| find_window(false, false))
+            .or_else(|| find_window(true, false))
         {
             selected[i] = true;
             is_window[i] = true;
@@ -714,6 +937,10 @@ fn connect_regions(
     let mut opening_phase: HashMap<(usize, usize), u8> = HashMap::new();
     let mut seam_axes: HashSet<SeamAxis> = HashSet::new();
     let mut junction_groups: Vec<Vec<(usize, usize)>> = Vec::new();
+    // Door-zone openings already placed (Issue #45): zone edges prefer
+    // the candidate nearest the growing cluster, so the zone's doors
+    // bunch into runs of neighbouring doors instead of scattering.
+    let mut placed_zone_cells: Vec<(usize, usize)> = Vec::new();
     for (i, e) in edges.iter().enumerate() {
         if !selected[i] {
             continue;
@@ -729,18 +956,68 @@ fn connect_regions(
         // interior wall (Issue #44): a seam opening is an extra route,
         // never a region's only lifeline, so the flat projection of
         // the floor stays connected as well as the torus itself.
-        let safe: Vec<(usize, usize)> = e
+        // Window-run edges (Issue #45) are first scoped to candidates
+        // on the run's wall line; the pillar-safe filter and the
+        // fallbacks then work exactly as for ordinary edges, widening
+        // only when the line itself offers nothing safe.
+        let restrict = run_restrict.get(&i).copied();
+        let in_scope = |c: &(usize, usize)| match restrict {
+            Some((true, line)) => {
+                c.1 == line
+                    && c.1 >= 1
+                    && c.1 + 1 < height
+                    && owner[(c.1 - 1) * width + c.0] != usize::MAX
+                    && owner[(c.1 + 1) * width + c.0] != usize::MAX
+            }
+            Some((false, line)) => {
+                c.0 == line
+                    && c.0 >= 1
+                    && c.0 + 1 < width
+                    && owner[c.1 * width + c.0 - 1] != usize::MAX
+                    && owner[c.1 * width + c.0 + 1] != usize::MAX
+            }
+            None => true,
+        };
+        let scoped: Vec<(usize, usize)> = e
             .candidates
+            .iter()
+            .copied()
+            .filter(|c| in_scope(c))
+            .collect();
+        let safe: Vec<(usize, usize)> = scoped
             .iter()
             .copied()
             .filter(|&(x, y)| !would_isolate_pillar(map, x, y))
             .collect();
-        let pool = if safe.is_empty() {
-            &e.candidates
-        } else {
+        let pool = if !safe.is_empty() {
             &safe
+        } else if !scoped.is_empty() {
+            &scoped
+        } else {
+            &e.candidates
         };
-        if let Some(&(x, y)) = pool.choose(rng) {
+        // Door-zone edges (Issue #45) pick the pool candidate nearest
+        // an already-placed zone opening (ties broken at random), so
+        // doors land beside doors along the zone's walls.
+        let pick = if door_zone_edges.contains(&i) && !placed_zone_cells.is_empty() {
+            let nearest = |c: &(usize, usize)| {
+                placed_zone_cells
+                    .iter()
+                    .map(|&p| c.0.abs_diff(p.0) + c.1.abs_diff(p.1))
+                    .min()
+                    .unwrap_or(usize::MAX)
+            };
+            let best = pool.iter().map(&nearest).min().unwrap_or(usize::MAX);
+            let tied: Vec<(usize, usize)> = pool
+                .iter()
+                .copied()
+                .filter(|c| nearest(c) == best)
+                .collect();
+            tied.choose(rng).copied()
+        } else {
+            pool.choose(rng).copied()
+        };
+        if let Some((x, y)) = pick {
             map.set(
                 x,
                 y,
@@ -751,6 +1028,9 @@ fn connect_regions(
                 },
             );
             opening_phase.insert((x, y), phase[i]);
+            if door_zone_edges.contains(&i) {
+                placed_zone_cells.push((x, y));
+            }
         } else if let Some(s) = e
             .seam
             .iter()
@@ -767,6 +1047,9 @@ fn connect_regions(
                 &mut opening_phase,
                 &mut seam_axes,
             );
+            if door_zone_edges.contains(&i) {
+                placed_zone_cells.extend(s.cells);
+            }
         }
     }
     // Seam guarantees (Issue #44): each axis needs at least one real
@@ -804,8 +1087,20 @@ fn connect_regions(
             );
         }
     }
-    repair_pillars(map, &edges, &mut opening_phase, &mut partner, &cell_edge);
+    let interior_room_pair: Vec<bool> = edges
+        .iter()
+        .map(|e| is_room_pair(e) && !e.candidates.is_empty())
+        .collect();
+    repair_pillars(
+        map,
+        &edges,
+        &mut opening_phase,
+        &mut partner,
+        &cell_edge,
+        &interior_room_pair,
+    );
     repair_junction_pillars(map, &mut junction_groups);
+    report
 }
 
 /// Write one seam opening (Issue #44): both ring cells get the same
@@ -1034,6 +1329,7 @@ fn repair_pillars(
     opening_phase: &mut HashMap<(usize, usize), u8>,
     partner: &mut HashMap<(usize, usize), (usize, usize)>,
     cell_edge: &HashMap<(usize, usize), usize>,
+    interior_room_pair: &[bool],
 ) {
     let width = map.width();
     let height = map.height();
@@ -1064,6 +1360,36 @@ fn repair_pillars(
             }
         }
     }
+    // Live count of interior room-to-room door openings: the door
+    // guarantee is evaluated at selection time, but a loop door beside
+    // a pillar is removable here — never remove the LAST one, or the
+    // guarantee silently dies in the repair (Issue #45). Relocating
+    // such a door within its pair is fine and keeps the count.
+    let is_door_tile = |t: Option<TileType>| {
+        matches!(
+            t,
+            Some(TILE_DOOR_FUSUMA | TILE_DOOR_KITCHEN | TILE_DOOR_TOILET | TILE_DOOR_GENKAN)
+        )
+    };
+    let mut interior_door_count = {
+        let mut counted: HashSet<usize> = HashSet::new();
+        let mut n = 0;
+        for &c in opening_phase.keys() {
+            if let Some(&ei) = cell_edge.get(&c) {
+                if interior_room_pair[ei]
+                    && is_door_tile(map.get(c.0 as i32, c.1 as i32))
+                    && counted.insert(ei)
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    let is_door_at = |map: &NobiscuitMap, c: (usize, usize)| {
+        is_door_tile(map.get(c.0 as i32, c.1 as i32))
+            && cell_edge.get(&c).is_some_and(|&ei| interior_room_pair[ei])
+    };
     for _ in 0..128 {
         let pillar = (0..height)
             .flat_map(|y| (0..width).map(move |x| (x, y)))
@@ -1080,15 +1406,19 @@ fn repair_pillars(
             .filter(|&(x, y)| is_opening_tile(map.get(x as i32, y as i32)))
             .collect();
         // 1) Remove an adjacent loop opening (both cells of a seam
-        // pair) — unless the pair is its axis's sole seam crossing.
+        // pair) — unless the pair is its axis's sole seam crossing,
+        // or the opening is the floor's last interior room-to-room
+        // door (its pair can still be relocated in step 2).
         if let Some(&(x, y)) = neighbours.iter().find(|c| {
             loop_cells.contains(c)
                 && !matches!(
                     pair_axis(partner, **c),
                     Some(axis) if seam_axis_count.get(&axis).copied().unwrap_or(0) <= 1
                 )
+                && !(interior_door_count <= 1 && is_door_at(map, **c))
         }) {
             let removed_axis = pair_axis(partner, (x, y));
+            let was_interior_door = is_door_at(map, (x, y));
             for c in opening_cells(partner, (x, y)) {
                 map.set(c.0, c.1, TILE_WALL);
                 loop_cells.retain(|&o| o != c);
@@ -1097,6 +1427,9 @@ fn repair_pillars(
             }
             if let Some(axis) = removed_axis {
                 *seam_axis_count.entry(axis).or_insert(0) -= 1;
+            }
+            if was_interior_door {
+                interior_door_count -= 1;
             }
             continue;
         }
@@ -1288,6 +1621,23 @@ fn generate_maze_full(
     height: usize,
     rng: &mut impl Rng,
 ) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>, Vec<Room>) {
+    let (map, rooms, kinds, corridors, _) = generate_maze_full_annotated(width, height, rng);
+    (map, rooms, kinds, corridors)
+}
+
+/// `generate_maze_full` plus the floor's anomaly report (Issue #45),
+/// for tests that pin the anomaly distribution.
+pub fn generate_maze_full_annotated(
+    width: usize,
+    height: usize,
+    rng: &mut impl Rng,
+) -> (
+    NobiscuitMap,
+    Vec<Room>,
+    Vec<FloorKind>,
+    Vec<Room>,
+    AnomalyReport,
+) {
     assert!(
         width >= 5 && height >= 5 && width % 2 == 1 && height % 2 == 1,
         "maze dimensions must be odd and at least five"
@@ -1310,7 +1660,7 @@ fn generate_maze_full(
             }
         }
     }
-    connect_regions(&mut map, &rooms, &owner, corridor_id, rng);
+    let report = connect_regions(&mut map, &rooms, &owner, corridor_id, rng);
     decorate_walls(&mut map, &owner, rng);
 
     let mut kinds = vec![FloorKind::Wood; width * height];
@@ -1321,7 +1671,7 @@ fn generate_maze_full(
             }
         }
     }
-    (map, rooms, kinds, corridors)
+    (map, rooms, kinds, corridors, report)
 }
 
 /// Simple entry point kept for tests and tooling; the game uses
@@ -1510,12 +1860,101 @@ pub struct BandPlan {
     pub kind: BandKind,
 }
 
+/// Place the staircase(s) of one boundary in its slot band: normally
+/// a single shaft anywhere in the usual start range; on an anomaly
+/// boundary (Issue #45), `want` shafts side by side sharing the
+/// boundary's direction. Consecutive shafts are spaced so the gap
+/// between them holds a real room (interior >= 3) between the two wall
+/// columns, and the outer shafts keep the usual margins (an entry room
+/// of >= 3 on the foot side, an exit room of >= 3 past the last top
+/// landing). The count falls back toward one when the floor is too
+/// narrow to hold the requested shafts at that spacing.
+fn place_shaft_group(
+    width: usize,
+    len: usize,
+    dir: i32,
+    y: usize,
+    want: usize,
+    rng: &mut impl Rng,
+) -> Vec<Shaft> {
+    let cols = len + 2;
+    // The entry-side segment beside a staircase needs room for a real
+    // room (interior >= 3), so a shaft never starts west of x=5, and
+    // its top landing keeps the same room east of it: max_x <= width-6.
+    let sx_min = 5;
+    let sx_max = width.saturating_sub(len + 7).max(sx_min);
+    // Minimum x step between consecutive shafts: the shaft itself, the
+    // two wall columns, and a >= 3-wide room between them.
+    let step = cols + 5;
+    let mut k = want;
+    while k > 1 && sx_min + (k - 1) * step > sx_max {
+        k -= 1;
+    }
+    if k == 1 {
+        return vec![Shaft {
+            x: rng.gen_range(sx_min..=sx_max),
+            y,
+            len,
+            dir,
+        }];
+    }
+    // Distribute the slack over the west margin, the inner gaps and
+    // the east margin as a uniform random composition, so every gap
+    // is exchangeable: drawing sequentially from the remainder would
+    // systematically widen the western gaps, tying the cluster's
+    // shape to its position (Issue #45's position-independence rule).
+    let slack = sx_max - (sx_min + (k - 1) * step);
+    let parts = slack_composition(slack, k + 1, rng);
+    let mut out = Vec::with_capacity(k);
+    let mut x = sx_min + parts[0];
+    for i in 0..k {
+        out.push(Shaft { x, y, len, dir });
+        if i + 1 < k {
+            x += step + parts[i + 1];
+        }
+    }
+    out
+}
+
+/// Uniform random composition of `total` into `parts` non-negative
+/// parts (stars and bars): draw `parts - 1` distinct cut points from
+/// `0..total + parts - 1` and take differences, which makes every
+/// part exchangeable — no part is favoured by its position.
+fn slack_composition(total: usize, parts: usize, rng: &mut impl Rng) -> Vec<usize> {
+    if parts <= 1 {
+        return vec![total];
+    }
+    if total == 0 {
+        return vec![0; parts];
+    }
+    let n = total + parts - 1;
+    let mut pool: Vec<usize> = (0..n).collect();
+    for i in 0..parts - 1 {
+        let j = rng.gen_range(i..n);
+        pool.swap(i, j);
+    }
+    let mut cuts: Vec<usize> = pool[..parts - 1].to_vec();
+    cuts.sort_unstable();
+    let mut out = Vec::with_capacity(parts);
+    let mut prev = 0usize;
+    for (i, &c) in cuts.iter().enumerate() {
+        let cut = c - i;
+        out.push(cut - prev);
+        prev = cut;
+    }
+    out.push(total - prev);
+    out
+}
+
 /// The world-level stair plan (Issue #30): decided before any floor is
 /// generated, so adjacent floors agree on where their shared staircase is.
 pub struct WorldPlan {
     pub bands: Vec<BandPlan>,
-    /// One staircase per floor boundary, indexed by boundary.
-    pub shafts: Vec<Shaft>,
+    /// Staircases per floor boundary, indexed by boundary: usually one
+    /// shaft, occasionally several side by side in the boundary's slot
+    /// band on an anomaly boundary (Issue #45). The goal boundary
+    /// always holds exactly one.
+    pub shafts: Vec<Vec<Shaft>>,
     pub num_floors: usize,
 }
 
@@ -1533,24 +1972,37 @@ impl WorldPlan {
                 .find(|b| b.kind == BandKind::ShaftSlot(slot))
                 .map(|b| b.y)
         };
-        let mut shafts = Vec::new();
+        let mut shafts: Vec<Vec<Shaft>> = Vec::new();
         for b in 0..num_floors.saturating_sub(1) {
             let Some(y) = slot_y(b % 2) else {
                 break; // slot band was dropped on a degenerate floor size
             };
-            let (dir, sx) = if b == num_floors - 2 {
+            if b == num_floors - 2 {
                 // The goal boundary: the goal floor needs corridor + door +
                 // room beyond the top landing, so keep the shaft west and
-                // always ascending eastward.
+                // always ascending eastward. The goal floor template is
+                // built around a single staircase, so this boundary never
+                // takes the multi-shaft anomaly (Issue #45).
                 let gmax = width.saturating_sub(len + 9).max(sx_min).min(sx_max);
-                (1, rng.gen_range(sx_min..=gmax))
+                shafts.push(vec![Shaft {
+                    x: rng.gen_range(sx_min..=gmax),
+                    y,
+                    len,
+                    dir: 1,
+                }]);
+                continue;
+            }
+            let dir = if rng.gen_bool(0.5) { 1 } else { -1 };
+            // 階段だらけ (Issue #45): a few boundaries grow 2-4 shafts
+            // side by side instead of one. The roll is per boundary and
+            // the placement slack is uniform, so a staircase cluster
+            // says nothing about where on the floor it happened.
+            let want = if rng.gen_bool(ANOMALY_STAIRS_CHANCE) {
+                2 + rng.gen_range(0..ANOMALY_STAIRS_MAX - 1)
             } else {
-                (
-                    if rng.gen_bool(0.5) { 1 } else { -1 },
-                    rng.gen_range(sx_min..=sx_max),
-                )
+                1
             };
-            shafts.push(Shaft { x: sx, y, len, dir });
+            shafts.push(place_shaft_group(width, len, dir, y, want, rng));
         }
         Self {
             bands,
@@ -1574,21 +2026,21 @@ impl WorldPlan {
     pub fn shafts_for_floor(&self, floor: usize) -> Vec<ShaftOnFloor> {
         let mut out = Vec::new();
         if floor > 0 {
-            if let Some(&shaft) = self.shafts.get(floor - 1) {
-                out.push(ShaftOnFloor {
+            if let Some(group) = self.shafts.get(floor - 1) {
+                out.extend(group.iter().map(|&shaft| ShaftOnFloor {
                     shaft,
                     end: StairEnd::Upper,
                     boundary: floor - 1,
-                });
+                }));
             }
         }
         if floor + 1 < self.num_floors {
-            if let Some(&shaft) = self.shafts.get(floor) {
-                out.push(ShaftOnFloor {
+            if let Some(group) = self.shafts.get(floor) {
+                out.extend(group.iter().map(|&shaft| ShaftOnFloor {
                     shaft,
                     end: StairEnd::Lower,
                     boundary: floor,
-                });
+                }));
             }
         }
         out
@@ -1711,32 +2163,55 @@ fn segment_rooms(
     }
 }
 
-/// The staircase band: the shaft run itself, plus rooms on ONE side. The
-/// entry side (foot side for the lower floor, top side for the upper
-/// floor) holds rooms; the other side stays solid wall, sealing the shaft.
-/// Exception: when a neighbouring band is also a staircase band, rooms go
-/// on BOTH sides — the plain side of the neighbouring shaft is dead wall
-/// fill, so a one-sided segment room facing it could never connect.
+/// The staircase band: the shaft run(s), plus rooms in the gaps. The
+/// entry side of each shaft (foot side for the lower floor, top side
+/// for the upper floor) holds rooms; a gap that serves no shaft's entry
+/// on this floor stays solid wall, sealing the shafts from the side.
+/// An anomaly boundary (Issue #45) puts several shafts in one band:
+/// the gap between two shafts then serves the entry of whichever
+/// neighbour enters through it (the west shaft's top side, the east
+/// shaft's foot side, or both when their directions differ), and gets
+/// rooms exactly when at least one of them does. Exception: when a
+/// neighbouring band is also a staircase band, rooms go in EVERY gap —
+/// the plain side of the neighbouring shaft is dead wall fill, so a
+/// one-sided segment room facing it could never connect.
 fn build_shaft_band(
     width: usize,
     band: &BandPlan,
-    sof: &ShaftOnFloor,
+    sofs: &[ShaftOnFloor],
     rooms: &mut Vec<Room>,
     rng: &mut impl Rng,
     rooms_both_sides: bool,
 ) {
-    let s = &sof.shaft;
+    debug_assert!(!sofs.is_empty(), "a shaft band always holds a shaft");
     // Foot side is west when ascending +x. The lower floor enters at the
     // foot; the upper floor exits at the top (the opposite side).
-    let room_is_west = matches!(
-        (sof.end, s.dir >= 0),
-        (StairEnd::Lower, true) | (StairEnd::Upper, false)
-    );
-    if room_is_west || rooms_both_sides {
-        segment_rooms(1, s.x.saturating_sub(2), band.y, band.h, rooms, rng);
+    let entry_is_west = |sof: &ShaftOnFloor| {
+        matches!(
+            (sof.end, sof.shaft.dir >= 0),
+            (StairEnd::Lower, true) | (StairEnd::Upper, false)
+        )
+    };
+    let mut order: Vec<usize> = (0..sofs.len()).collect();
+    order.sort_by_key(|&i| sofs[i].shaft.x);
+    // Gaps as (first interior column, last interior column, gets rooms).
+    let first = &sofs[order[0]];
+    let last = &sofs[order[order.len() - 1]];
+    let mut gaps: Vec<(usize, usize, bool)> = Vec::new();
+    gaps.push((1, first.shaft.x.saturating_sub(2), entry_is_west(first)));
+    for pair in order.windows(2) {
+        let (a, b) = (&sofs[pair[0]], &sofs[pair[1]]);
+        gaps.push((
+            a.shaft.max_x() + 2,
+            b.shaft.x.saturating_sub(2),
+            !entry_is_west(a) || entry_is_west(b),
+        ));
     }
-    if !room_is_west || rooms_both_sides {
-        segment_rooms(s.max_x() + 2, width - 2, band.y, band.h, rooms, rng);
+    gaps.push((last.shaft.max_x() + 2, width - 2, !entry_is_west(last)));
+    for (x0, x1, serves_entry) in gaps {
+        if serves_entry || rooms_both_sides {
+            segment_rooms(x0, x1, band.y, band.h, rooms, rng);
+        }
     }
 }
 
@@ -1753,6 +2228,27 @@ fn generate_planned_floor(
     floor_shafts: &[ShaftOnFloor],
     rng: &mut impl Rng,
 ) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>, Vec<Room>) {
+    let (map, rooms, kinds, corridors, _) =
+        generate_planned_floor_annotated(width, height, bands, floor_shafts, rng);
+    (map, rooms, kinds, corridors)
+}
+
+/// `generate_planned_floor` plus the floor's anomaly report
+/// (Issue #45), for tests that pin the anomaly distribution.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_planned_floor_annotated(
+    width: usize,
+    height: usize,
+    bands: &[BandPlan],
+    floor_shafts: &[ShaftOnFloor],
+    rng: &mut impl Rng,
+) -> (
+    NobiscuitMap,
+    Vec<Room>,
+    Vec<FloorKind>,
+    Vec<Room>,
+    AnomalyReport,
+) {
     let mut map = NobiscuitMap::new(width, height);
     let mut rooms: Vec<Room> = Vec::new();
 
@@ -1868,16 +2364,24 @@ fn generate_planned_floor(
                 }
             }
             BandKind::ShaftSlot(slot) => {
-                match floor_shafts.iter().find(|sof| sof.boundary % 2 == slot) {
-                    Some(sof) => {
-                        let touches_shaft_band = [band_idx.checked_sub(1), Some(band_idx + 1)]
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|i| bands.get(i))
-                            .any(|b| matches!(b.kind, BandKind::ShaftSlot(_)));
-                        build_shaft_band(width, band, sof, &mut rooms, rng, touches_shaft_band);
-                    }
-                    None => segment_rooms(1, width - 2, band.y, band.h, &mut rooms, rng),
+                // Every shaft of this floor whose boundary uses this
+                // slot lives in this band (Issue #45: an anomaly
+                // boundary contributes several, all of one boundary, so
+                // all share this floor's end of their staircases).
+                let band_sofs: Vec<ShaftOnFloor> = floor_shafts
+                    .iter()
+                    .copied()
+                    .filter(|sof| sof.boundary % 2 == slot)
+                    .collect();
+                if band_sofs.is_empty() {
+                    segment_rooms(1, width - 2, band.y, band.h, &mut rooms, rng);
+                } else {
+                    let touches_shaft_band = [band_idx.checked_sub(1), Some(band_idx + 1)]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|i| bands.get(i))
+                        .any(|b| matches!(b.kind, BandKind::ShaftSlot(_)));
+                    build_shaft_band(width, band, &band_sofs, &mut rooms, rng, touches_shaft_band);
                 }
             }
         }
@@ -1917,7 +2421,7 @@ fn generate_planned_floor(
         };
         map.set(open_x, s.y, TILE_EMPTY);
     }
-    connect_regions(&mut map, &rooms, &owner, corridor_id, rng);
+    let report = connect_regions(&mut map, &rooms, &owner, corridor_id, rng);
     decorate_walls(&mut map, &owner, rng);
 
     let mut kinds = vec![FloorKind::Wood; width * height];
@@ -1936,7 +2440,7 @@ fn generate_planned_floor(
             }
         }
     }
-    (map, rooms, kinds, corridors)
+    (map, rooms, kinds, corridors, report)
 }
 
 /// Build the goal floor for the top level around its boundary staircase:
@@ -2048,6 +2552,7 @@ pub fn generate_floor_full(
             // world unwinnable, so fail loudly instead.
             plan.shafts
                 .get(floor_index - 1)
+                .and_then(|group| group.first())
                 .copied()
                 .expect("world plan must contain the top boundary shaft for the goal floor")
         };
@@ -2468,6 +2973,361 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Rebuild the owner grid from rooms + corridors (mirrors the
+    /// generation fill) for the Issue #45 anomaly oracles.
+    fn owner_grid(rooms: &[Room], corridors: &[Room], w: usize, h: usize) -> Vec<usize> {
+        let mut owner = vec![usize::MAX; w * h];
+        for (i, r) in rooms.iter().chain(corridors.iter()).enumerate() {
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    owner[y * w + x] = i;
+                }
+            }
+        }
+        owner
+    }
+
+    /// Interior openings between regions `a` and `b` in the finished
+    /// map: (cell, tile) for each opening cell whose two sides are
+    /// exactly those regions.
+    fn openings_between(
+        map: &NobiscuitMap,
+        owner: &[usize],
+        w: usize,
+        h: usize,
+        a: usize,
+        b: usize,
+    ) -> Vec<((usize, usize), TileType)> {
+        let mut out = Vec::new();
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let Some(t) = map.get(x as i32, y as i32) else {
+                    continue;
+                };
+                if !is_opening_tile(Some(t)) {
+                    continue;
+                }
+                let pair = |o1: usize, o2: usize| {
+                    o1 != usize::MAX
+                        && o2 != usize::MAX
+                        && o1 != o2
+                        && o1.min(o2) == a.min(b)
+                        && o1.max(o2) == a.max(b)
+                };
+                let (n, s) = (owner[(y - 1) * w + x], owner[(y + 1) * w + x]);
+                let (e, wst) = (owner[y * w + x + 1], owner[y * w + x - 1]);
+                if pair(n, s) || pair(e, wst) {
+                    out.push(((x, y), t));
+                }
+            }
+        }
+        out
+    }
+
+    fn is_door_tile(t: TileType) -> bool {
+        matches!(
+            t,
+            TILE_DOOR_FUSUMA | TILE_DOOR_KITCHEN | TILE_DOOR_TOILET | TILE_DOOR_GENKAN
+        )
+    }
+
+    /// Issue #45: anomaly staircase groups share their slot band row
+    /// and direction, keep a >= 3-wide room gap between neighbours and
+    /// the usual outer margins, and the goal boundary always stays
+    /// single. Clusters actually occur across seeds and sizes.
+    #[test]
+    fn anomaly_stair_groups_are_spaced_and_share_a_band() {
+        let mut multi = 0;
+        for seed in 0..200u64 {
+            for &(w, h, nf) in &[(31usize, 25usize, 4usize), (51, 41, 5), (121, 91, 12)] {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let plan = WorldPlan::new(w, h, nf, &mut rng);
+                assert_eq!(plan.shafts.len(), nf - 1, "seed={seed} {w}x{h}");
+                assert_eq!(
+                    plan.shafts[nf - 2].len(),
+                    1,
+                    "goal boundary must stay single seed={seed} {w}x{h}"
+                );
+                for g in &plan.shafts {
+                    if g.len() >= 2 {
+                        multi += 1;
+                    }
+                    assert!(g.len() <= ANOMALY_STAIRS_MAX, "seed={seed} {w}x{h}");
+                    for s in g {
+                        assert!(s.x >= 5, "shaft west margin seed={seed} {w}x{h}");
+                        assert!(s.max_x() <= w - 6, "shaft east margin seed={seed} {w}x{h}");
+                    }
+                    for pair in g.windows(2) {
+                        assert_eq!(pair[0].y, pair[1].y, "cluster shares its band");
+                        assert_eq!(pair[0].dir, pair[1].dir, "cluster shares its direction");
+                        assert!(
+                            pair[1].x >= pair[0].max_x() + 6,
+                            "gap between cluster shafts holds a room: seed={seed} {w}x{h}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(multi >= 10, "staircase clusters too rare: {multi}");
+    }
+
+    /// Issue #45: on a door-zone floor, every opening placed between
+    /// two zone regions is a door (never a window), the zone carries
+    /// at least the minimum door count, and the floor stays connected.
+    #[test]
+    fn door_zone_openings_are_all_doors() {
+        let mut found = 0;
+        for seed in 0..200u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (map, rooms, _, corridors, report) = generate_maze_full_annotated(31, 25, &mut rng);
+            let Some(zone) = &report.door_zone else {
+                continue;
+            };
+            found += 1;
+            let owner = owner_grid(&rooms, &corridors, 31, 25);
+            let mut doors = 0;
+            for i in 0..zone.len() {
+                for j in i + 1..zone.len() {
+                    for (_, t) in openings_between(&map, &owner, 31, 25, zone[i], zone[j]) {
+                        assert!(
+                            is_door_tile(t),
+                            "non-door opening {t:?} inside door zone seed={seed}"
+                        );
+                        doors += 1;
+                    }
+                }
+            }
+            assert!(
+                doors >= DOOR_ZONE_MIN_EDGES,
+                "door zone with only {doors} doors seed={seed}"
+            );
+            assert!(verify_connectivity(&map, 31, 25), "seed={seed}");
+            if found >= 5 {
+                break;
+            }
+        }
+        assert!(found >= 3, "door zones too rare in sweep: {found}");
+    }
+
+    /// Issue #45: a window run is a real line of pass-through windows:
+    /// at least 3 windows survive on the reported wall line, each with
+    /// a region on both sides, strung along the line without big gaps.
+    #[test]
+    fn window_run_is_a_line_of_windows() {
+        let mut found = 0;
+        for seed in 0..200u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (map, rooms, _, corridors, report) = generate_maze_full_annotated(31, 25, &mut rng);
+            let Some(run) = report.window_run else {
+                continue;
+            };
+            found += 1;
+            let owner = owner_grid(&rooms, &corridors, 31, 25);
+            let mut cells: Vec<usize> = Vec::new();
+            if run.horizontal {
+                for x in 1..30 {
+                    if map.get(x as i32, run.line as i32) == Some(TILE_WINDOW_PASS) {
+                        let (n, s) = (
+                            owner[(run.line - 1) * 31 + x],
+                            owner[(run.line + 1) * 31 + x],
+                        );
+                        if n != usize::MAX && s != usize::MAX && n != s {
+                            cells.push(x);
+                        }
+                    }
+                }
+            } else {
+                for y in 1..24 {
+                    if map.get(run.line as i32, y as i32) == Some(TILE_WINDOW_PASS) {
+                        let (e, wst) = (owner[y * 31 + run.line + 1], owner[y * 31 + run.line - 1]);
+                        if e != usize::MAX && wst != usize::MAX && e != wst {
+                            cells.push(y);
+                        }
+                    }
+                }
+            }
+            assert!(
+                cells.len() >= 3,
+                "window run degenerated to {} windows seed={seed}",
+                cells.len()
+            );
+            cells.sort_unstable();
+            let max_gap = cells.windows(2).map(|p| p[1] - p[0]).max().unwrap_or(0);
+            assert!(
+                max_gap <= 9,
+                "window run scattered: gap {max_gap} seed={seed} cells={cells:?}"
+            );
+            assert!(verify_connectivity(&map, 31, 25), "seed={seed}");
+            if found >= 5 {
+                break;
+            }
+        }
+        assert!(found >= 3, "window runs too rare in sweep: {found}");
+    }
+
+    /// Regression (Issue #45 review): the room-to-room door guarantee
+    /// must hold in the FINISHED map as an interior-wall door, not
+    /// just at selection time — a seam-only pair can satisfy the
+    /// selection-time check while the flat projection has no
+    /// room-to-room door at all. Mutation-verified: with the
+    /// interior-pair preference reverted, seeds 171, 380, 500, 584,
+    /// 1209, 1250 and 1471 in this sweep produce floors with no
+    /// interior room-to-room door.
+    #[test]
+    fn door_guarantee_lands_an_interior_door() {
+        for seed in 0..1500u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (map, rooms, _, corridors, _) = generate_maze_full_annotated(15, 13, &mut rng);
+            if rooms.len() < 2 {
+                continue;
+            }
+            let owner = owner_grid(&rooms, &corridors, 15, 13);
+            let mut interior_doors = 0;
+            for y in 1..12usize {
+                for x in 1..14usize {
+                    let Some(t) = map.get(x as i32, y as i32) else {
+                        continue;
+                    };
+                    if !is_door_tile(t) {
+                        continue;
+                    }
+                    for (a, b) in [
+                        (owner[(y - 1) * 15 + x], owner[(y + 1) * 15 + x]),
+                        (owner[y * 15 + x - 1], owner[y * 15 + x + 1]),
+                    ] {
+                        if a < rooms.len() && b < rooms.len() && a != b {
+                            interior_doors += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                interior_doors >= 1,
+                "seed {seed}: finished floor has no interior room-to-room door"
+            );
+        }
+    }
+
+    /// Issue #45 distribution: anomalies stay occasional (the rates
+    /// below are measured against the ANOMALY_*_CHANCE constants with
+    /// wide margins), and their placement is position-independent —
+    /// zone centroids and run lines spread over every third of the
+    /// floor, and staircase clusters appear in both slots and both
+    /// halves of the floor.
+    #[test]
+    fn anomaly_rates_and_position_independence() {
+        let (mut dz, mut wr, mut any) = (0usize, 0usize, 0usize);
+        let mut zone_x = [0usize; 3];
+        let mut zone_y = [0usize; 3];
+        let mut run_pos = [0usize; 3];
+        for seed in 0..1000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, rooms, _, corridors, report) = generate_maze_full_annotated(31, 25, &mut rng);
+            let mut has = false;
+            if let Some(zone) = &report.door_zone {
+                dz += 1;
+                has = true;
+                let regions: Vec<&Room> = rooms.iter().chain(corridors.iter()).collect();
+                let (mut cx, mut cy) = (0.0f64, 0.0f64);
+                for &id in zone {
+                    let r = regions[id];
+                    cx += r.x as f64 + r.w as f64 / 2.0;
+                    cy += r.y as f64 + r.h as f64 / 2.0;
+                }
+                cx /= zone.len() as f64;
+                cy /= zone.len() as f64;
+                zone_x[((cx * 3.0 / 31.0) as usize).min(2)] += 1;
+                zone_y[((cy * 3.0 / 25.0) as usize).min(2)] += 1;
+            }
+            if let Some(run) = &report.window_run {
+                wr += 1;
+                has = true;
+                let t = if run.horizontal {
+                    run.line * 3 / 25
+                } else {
+                    run.line * 3 / 31
+                };
+                run_pos[t.min(2)] += 1;
+            }
+            if has {
+                any += 1;
+            }
+        }
+        // Bands are ~±45% around the measured values on this fixed
+        // seed set (door 35, window 42, any 75 per 1000): tight
+        // enough that halving a chance constant fails the test.
+        assert!(
+            (0.022..=0.052).contains(&(dz as f64 / 1000.0)),
+            "door zone rate {dz}/1000"
+        );
+        assert!(
+            (0.028..=0.062).contains(&(wr as f64 / 1000.0)),
+            "window run rate {wr}/1000"
+        );
+        assert!(
+            (0.05..=0.11).contains(&(any as f64 / 1000.0)),
+            "any-anomaly rate {any}/1000"
+        );
+        for (name, thirds) in [
+            ("zone x", zone_x),
+            ("zone y", zone_y),
+            ("run line", run_pos),
+        ] {
+            let total: usize = thirds.iter().sum();
+            assert!(total >= 20, "{name}: too few samples {thirds:?}");
+            for (i, &c) in thirds.iter().enumerate() {
+                assert!(
+                    c * 10 >= total,
+                    "{name} third {i} starved (position bias?): {thirds:?}"
+                );
+                assert!(
+                    c * 4 <= total * 3,
+                    "{name} third {i} dominates (position bias?): {thirds:?}"
+                );
+            }
+        }
+        // Staircase clusters: rate per non-goal boundary, both slots,
+        // both halves of the floor.
+        let (mut multi, mut bounds, mut west, mut east) = (0usize, 0usize, 0usize, 0usize);
+        let mut slots = [0usize; 2];
+        for seed in 0..400u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let plan = WorldPlan::new(31, 25, 4, &mut rng);
+            for (b, g) in plan.shafts.iter().enumerate() {
+                if b + 1 == plan.shafts.len() {
+                    continue; // goal boundary
+                }
+                bounds += 1;
+                if g.len() >= 2 {
+                    multi += 1;
+                    slots[b % 2] += 1;
+                    for s in g {
+                        if s.x + s.cols() / 2 < 31 / 2 {
+                            west += 1;
+                        } else {
+                            east += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let rate = multi as f64 / bounds as f64;
+        // Measured 31/800 on this fixed seed set; the band catches a
+        // halved or doubled ANOMALY_STAIRS_CHANCE.
+        assert!(
+            (0.022..=0.06).contains(&rate),
+            "multi-shaft boundary rate {multi}/{bounds}"
+        );
+        assert!(
+            west >= 5 && east >= 5,
+            "cluster x spread west={west} east={east}"
+        );
+        assert!(
+            slots[0] >= 1 && slots[1] >= 1,
+            "clusters in both slots: {slots:?}"
+        );
     }
 
     /// Issue #33 oracle: corridor<->corridor direct junctions actually
