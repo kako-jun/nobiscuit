@@ -58,6 +58,60 @@ pub struct WindowRun {
     pub openings: usize,
 }
 
+/// A spatial block of rooms (Issue #47): a role set placed as one
+/// adjacent cluster — a composed part of the house — instead of
+/// scattering the roles room by room. Inside a block, rooms connect
+/// room to room by doors; corridors stay outside the block (a block
+/// may still touch corridors at its boundary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    /// Kitchen + bath + toilet as one contiguous cluster.
+    Water,
+    /// Living room + an adjacent continuation room (washitsu).
+    Living,
+    /// Bedroom + a small closet-like room.
+    Bedroom,
+}
+
+/// One formed block: its kind and the member room ids, sorted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub kind: BlockKind,
+    pub members: Vec<usize>,
+}
+
+/// The blocks formed on one floor (Issue #47). Floors form zero to a
+/// few blocks; a floor with no block is fine. Block placement is
+/// position-independent by construction (see `assign_roles`): a
+/// block's kind never reveals where on the floor it sits.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlockReport {
+    pub blocks: Vec<Block>,
+}
+
+impl BlockReport {
+    /// Is the region pair (a, b) inside one block?
+    pub fn is_block_pair(&self, a: usize, b: usize) -> bool {
+        self.blocks
+            .iter()
+            .any(|bl| bl.members.contains(&a) && bl.members.contains(&b))
+    }
+
+    /// The block of the given kind, if the floor formed one.
+    /// Kept for tests and tooling; the game itself only needs
+    /// `is_block_pair` during generation.
+    #[allow(dead_code)]
+    pub fn of_kind(&self, kind: BlockKind) -> Option<&Block> {
+        self.blocks.iter().find(|bl| bl.kind == kind)
+    }
+
+    /// All blocks of the given kind (extra water sets form several).
+    #[allow(dead_code)]
+    pub fn all_of_kind(&self, kind: BlockKind) -> Vec<&Block> {
+        self.blocks.iter().filter(|bl| bl.kind == kind).collect()
+    }
+}
+
 /// What a room is for. Assigned once per floor after the plan is laid out;
 /// door types and floor materials are derived from the roles on both sides
 /// of an opening, never from room area (Issue #38, replacing the #35 rule
@@ -347,13 +401,81 @@ fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Vec<Ro
     (rooms, corridors)
 }
 
-/// Assign roles for one floor: the spawn room is the genkan, the largest
-/// room is the living room, and the smallest rooms become the water rooms
-/// (toilet, bath, kitchen in that order). Floors with many rooms get
-/// additional water-room sets, like the endless house repeating itself.
-fn assign_roles(rooms: &mut [Room], rng: &mut impl Rng) {
+/// Do two rooms share an interior wall at least 2 cells long? That is
+/// the smallest shared wall that reliably carries a door candidate
+/// under the jamb rule in `connect_regions`. Seam adjacency (Issue
+/// #44) deliberately does NOT count: a block never depends on a seam
+/// crossing, the same rule the spanning tree follows.
+fn rooms_share_wall(a: &Room, b: &Room) -> bool {
+    let overlap =
+        |a0: usize, a1: usize, b0: usize, b1: usize| a1.min(b1).saturating_sub(a0.max(b0));
+    // Side by side: one's east wall line is the other's west wall line.
+    if (a.x + a.w + 1 == b.x || b.x + b.w + 1 == a.x)
+        && overlap(a.y, a.y + a.h, b.y, b.y + b.h) >= 2
+    {
+        return true;
+    }
+    // Stacked: one's south wall line is the other's north wall line.
+    (a.y + a.h + 1 == b.y || b.y + b.h + 1 == a.y) && overlap(a.x, a.x + a.w, b.x, b.x + b.w) >= 2
+}
+
+/// Room adjacency lists over shared interior walls (`rooms_share_wall`).
+fn room_adjacency(rooms: &[Room]) -> Vec<Vec<usize>> {
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); rooms.len()];
+    for a in 0..rooms.len() {
+        for b in a + 1..rooms.len() {
+            if rooms_share_wall(&rooms[a], &rooms[b]) {
+                adj[a].push(b);
+                adj[b].push(a);
+            }
+        }
+    }
+    adj
+}
+
+/// Deterministic per-layout jitter for block candidate tie-breaks,
+/// derived from the member rooms' own geometry. Unlike the room index
+/// (band-major, so index order leans toward the top bands) a geometry
+/// hash is position-scattered, and unlike the rng it consumes nothing
+/// from the caller's stream, so block formation never shifts the
+/// downstream generation pins.
+fn block_jitter(rooms: &[Room], members: &[usize]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &i in members {
+        let r = &rooms[i];
+        for v in [r.x, r.y, r.w, r.h] {
+            h ^= v as u64 + 0x9e37_79b9_7f4a_7c15;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h % 3
+}
+
+/// Assign roles for one floor and form the spatial blocks (Issue
+/// #47): the spawn room is the genkan and the largest room is the
+/// living room, as before — but the role sets are then placed as
+/// adjacent clusters (blocks), not scattered by area alone:
+///
+/// - the living room takes an adjacent continuation room (washitsu)
+///   as the living block;
+/// - each water set (toilet / bath / kitchen) goes to one connected
+///   triple of neighbouring rooms, preferring the smallest total
+///   area, so the water rooms sit together as one block. Floors with
+///   many rooms get additional water sets, like the endless house
+///   repeating itself; a set that finds no connected triple left
+///   falls back to the old scattered-by-area assignment and forms
+///   no block;
+/// - a bedroom plus a small adjacent room forms the bedroom block
+///   (the small room reads as its closet).
+///
+/// Selection is by area plus a geometry-hash jitter (`block_jitter`),
+/// never by position: blocks can appear anywhere on the floor and a
+/// block's kind never reveals where it sits (owner principle, Issue
+/// #45). Roles are deterministic given the plan.
+fn assign_roles(rooms: &mut [Room], rng: &mut impl Rng) -> BlockReport {
+    let mut report = BlockReport::default();
     if rooms.is_empty() {
-        return;
+        return report;
     }
     let genkan = rooms
         .iter()
@@ -363,27 +485,131 @@ fn assign_roles(rooms: &mut [Room], rng: &mut impl Rng) {
 
     let mut largest: Vec<usize> = (0..rooms.len()).filter(|&i| i != genkan).collect();
     largest.sort_by_key(|&i| rooms[i].area());
-    if let Some(&living) = largest.last() {
+    let living = largest.last().copied();
+    if let Some(living) = living {
         rooms[living].role = RoomRole::Living;
     }
 
-    let sets = (rooms.len() / 24).max(1);
-    let mut by_area: Vec<usize> = (0..rooms.len())
-        .filter(|&i| rooms[i].role == RoomRole::Bedroom)
-        .collect();
-    by_area.sort_by_key(|&i| rooms[i].area());
-    let mut cursor = 0;
-    for _ in 0..sets {
-        for role in [RoomRole::Toilet, RoomRole::Bath, RoomRole::Kitchen] {
-            if cursor >= by_area.len() {
-                break;
-            }
-            let idx = by_area[cursor];
-            cursor += 1;
-            rooms[idx].role = role;
+    let adj = room_adjacency(rooms);
+    let free = |rooms: &[Room], i: usize| rooms[i].role == RoomRole::Bedroom;
+    let mut in_block = vec![false; rooms.len()];
+
+    // Living block: the continuation room is the largest free room
+    // adjacent to the living room (a proper second room, tatami like
+    // the living room itself). Formed before the water sets: the
+    // living room has only one neighbourhood to draw from, while
+    // water triples are plentiful.
+    if let Some(living) = living {
+        let mut cands: Vec<usize> = adj[living]
+            .iter()
+            .copied()
+            .filter(|&i| free(rooms, i))
+            .collect();
+        cands.sort_by_key(|&i| (rooms[i].area(), block_jitter(rooms, &[living, i])));
+        if let Some(&cont) = cands.last() {
+            in_block[living] = true;
+            in_block[cont] = true;
+            let mut members = vec![living, cont];
+            members.sort_unstable();
+            report.blocks.push(Block {
+                kind: BlockKind::Living,
+                members,
+            });
         }
     }
+
+    // Water blocks: one connected triple per set.
+    let sets = (rooms.len() / 24).max(1);
+    for _ in 0..sets {
+        // Enumerate connected triples (paths and triangles) among the
+        // free rooms: a middle room joined to two of its neighbours,
+        // or a pair of neighbours that are also joined to each other.
+        let mut triples: Vec<[usize; 3]> = Vec::new();
+        for mid in 0..rooms.len() {
+            if !free(rooms, mid) || in_block[mid] {
+                continue;
+            }
+            let ns: Vec<usize> = adj[mid]
+                .iter()
+                .copied()
+                .filter(|&i| free(rooms, i) && !in_block[i])
+                .collect();
+            for x in 0..ns.len() {
+                for y in x + 1..ns.len() {
+                    let mut t = [mid, ns[x], ns[y]];
+                    t.sort_unstable();
+                    triples.push(t);
+                }
+            }
+        }
+        triples.sort_unstable();
+        triples.dedup();
+        let best = triples.iter().min_by_key(|t| {
+            (
+                t.iter().map(|&i| rooms[i].area()).sum::<usize>(),
+                block_jitter(rooms, t.as_slice()),
+            )
+        });
+        if let Some(t) = best.copied() {
+            // Smallest of the triple is the toilet, then the bath,
+            // then the kitchen — the old per-set area order.
+            let mut by_area = t;
+            by_area.sort_by_key(|&i| rooms[i].area());
+            rooms[by_area[0]].role = RoomRole::Toilet;
+            rooms[by_area[1]].role = RoomRole::Bath;
+            rooms[by_area[2]].role = RoomRole::Kitchen;
+            for &i in &t {
+                in_block[i] = true;
+            }
+            report.blocks.push(Block {
+                kind: BlockKind::Water,
+                members: t.to_vec(),
+            });
+        } else {
+            // No connected triple left: keep the floor supplied with
+            // water rooms by the old scattered assignment (no block).
+            let mut by_area: Vec<usize> = (0..rooms.len())
+                .filter(|&i| free(rooms, i) && !in_block[i])
+                .collect();
+            by_area.sort_by_key(|&i| rooms[i].area());
+            for (role, &idx) in [RoomRole::Toilet, RoomRole::Bath, RoomRole::Kitchen]
+                .iter()
+                .zip(by_area.iter())
+            {
+                rooms[idx].role = *role;
+            }
+        }
+    }
+
+    // Bedroom block: a bedroom plus the smallest adjacent free room
+    // (its closet). Only when a pair survives the blocks above.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for a in 0..rooms.len() {
+        if !free(rooms, a) || in_block[a] {
+            continue;
+        }
+        for &b in &adj[a] {
+            if b > a && free(rooms, b) && !in_block[b] {
+                pairs.push((a, b));
+            }
+        }
+    }
+    let best_pair = pairs.iter().min_by_key(|&&(a, b)| {
+        (
+            rooms[a].area().min(rooms[b].area()),
+            block_jitter(rooms, &[a, b]),
+        )
+    });
+    if let Some(&(a, b)) = best_pair {
+        in_block[a] = true;
+        in_block[b] = true;
+        report.blocks.push(Block {
+            kind: BlockKind::Bedroom,
+            members: vec![a, b],
+        });
+    }
     let _ = rng; // roles are deterministic given the plan; rng kept for symmetry
+    report
 }
 
 /// A connection belongs to a pair of regions, not to each wall cell.
@@ -478,6 +704,7 @@ fn connect_regions(
     rooms: &[Room],
     owner: &[usize],
     corridor_id: Option<usize>,
+    blocks: &BlockReport,
     rng: &mut impl Rng,
 ) -> AnomalyReport {
     let width = map.width();
@@ -590,6 +817,8 @@ fn connect_regions(
     // a floor may hold several corridor segments).
     let is_corridor = |id: usize| corridor_id.is_some_and(|base| id >= base);
     let is_cc = |e: &Connection| is_corridor(e.a) && is_corridor(e.b);
+    // Room pairs inside one spatial block (Issue #47).
+    let is_block_pair = |e: &Connection| e.a != e.b && blocks.is_block_pair(e.a, e.b);
     // Region ids run over rooms and every corridor segment; derive the
     // count from the owner grid so multi-corridor floors (Issue #33)
     // size the union-find correctly.
@@ -633,6 +862,26 @@ fn connect_regions(
         if a != b {
             selected[i] = true;
             parent[a] = b;
+            degree[e.a] += 1;
+            degree[e.b] += 1;
+        }
+    }
+
+    // Blocks (Issue #47): every intra-block pair that shares an
+    // interior wall is opened as a door, so a block's rooms connect
+    // room to room directly — the block reads as one part of the
+    // house and never routes its internal traffic through a corridor.
+    // Like the tree edges these keep placement phase 0: the pillar
+    // repair may relocate a block opening within its pair but never
+    // remove it. Block pairs are also excluded from the window
+    // selections below (window runs, loop windows, the forced window
+    // — which may fall back to a block pair only when no other pair
+    // can carry its guarantee, and even then only to a seam-only
+    // pair, since every interior block pair is already selected
+    // here): a block's internal openings are doors.
+    for (i, e) in edges.iter().enumerate() {
+        if !selected[i] && is_block_pair(e) && !e.candidates.is_empty() {
+            selected[i] = true;
             degree[e.a] += 1;
             degree[e.b] += 1;
         }
@@ -735,22 +984,80 @@ fn connect_regions(
                         && e.a != e.b
                         && !is_cc(e)
                         && !touches_door_zone(e)
+                        && !is_block_pair(e)
                         && window_allowed(rooms, corridor_id, e.a, e.b)
                         && on_line(e, horizontal, line)
                 })
                 .collect()
         };
+        // A run is a contiguous CHAIN of pairs along the line, not
+        // necessarily the whole line: consecutive pairs join the
+        // chain only while their on-line candidate ranges stay
+        // within 9 cells of each other (next pair's farthest
+        // candidate minus the previous pair's nearest), which
+        // guarantees the placed windows land at most 9 apart no
+        // matter which safe candidate placement picks. Anything
+        // that interrupts the line — a tree door, a block pair
+        // (Issue #47: a block's internal opening is a door), a
+        // water pair — simply ends the chain there; the run and the
+        // block are both composed parts and neither yields.
+        let line_positions = |e: &Connection, horizontal: bool, line: usize| -> Vec<usize> {
+            e.candidates
+                .iter()
+                .copied()
+                .filter(|&(cx, cy)| {
+                    if horizontal {
+                        cy == line
+                            && cy >= 1
+                            && cy + 1 < height
+                            && owner[(cy - 1) * width + cx] != usize::MAX
+                            && owner[(cy + 1) * width + cx] != usize::MAX
+                    } else {
+                        cx == line
+                            && cx >= 1
+                            && cx + 1 < width
+                            && owner[cy * width + cx - 1] != usize::MAX
+                            && owner[cy * width + cx + 1] != usize::MAX
+                    }
+                })
+                .map(|(cx, cy)| if horizontal { cx } else { cy })
+                .collect()
+        };
         let mut lines: Vec<(bool, usize, Vec<usize>)> = Vec::new();
-        for y in 1..height - 1 {
-            let es = line_edges(true, y);
-            if es.len() >= WINDOW_RUN_MIN_OPENINGS {
-                lines.push((true, y, es));
+        for (horizontal, line) in (1..height - 1)
+            .map(|y| (true, y))
+            .chain((1..width - 1).map(|x| (false, x)))
+        {
+            let es = line_edges(horizontal, line);
+            if es.len() < WINDOW_RUN_MIN_OPENINGS {
+                continue;
             }
-        }
-        for x in 1..width - 1 {
-            let es = line_edges(false, x);
-            if es.len() >= WINDOW_RUN_MIN_OPENINGS {
-                lines.push((false, x, es));
+            let mut ranged: Vec<(usize, usize, usize)> = es
+                .iter()
+                .map(|&i| {
+                    let pos = line_positions(&edges[i], horizontal, line);
+                    (
+                        i,
+                        *pos.iter().min().unwrap_or(&0),
+                        *pos.iter().max().unwrap_or(&0),
+                    )
+                })
+                .collect();
+            ranged.sort_by_key(|&(_, lo, _)| lo);
+            let mut chain: Vec<usize> = Vec::new();
+            let mut prev_min = 0usize;
+            for (i, lo, hi) in ranged {
+                if !chain.is_empty() && hi - prev_min > 9 {
+                    if chain.len() >= WINDOW_RUN_MIN_OPENINGS {
+                        lines.push((horizontal, line, chain.clone()));
+                    }
+                    chain.clear();
+                }
+                chain.push(i);
+                prev_min = lo;
+            }
+            if chain.len() >= WINDOW_RUN_MIN_OPENINGS {
+                lines.push((horizontal, line, chain));
             }
         }
         if let Some((horizontal, line, es)) = lines.choose(rng).cloned() {
@@ -804,6 +1111,7 @@ fn connect_regions(
             is_window[i] = e.a != e.b
                 && !is_cc(e)
                 && !touches_door_zone(e)
+                && !is_block_pair(e)
                 && window_allowed(rooms, corridor_id, e.a, e.b)
                 && rng.gen_bool(0.5);
             degree[e.a] += 1;
@@ -868,7 +1176,7 @@ fn connect_regions(
         // (a seam-only window pair does not make a window route in the
         // flat projection); fall back step by step so the route
         // guarantee still holds on cramped floors.
-        let find_window = |allow_zone: bool, interior_only: bool| {
+        let find_window = |allow_zone: bool, interior_only: bool, allow_block: bool| {
             edges
                 .iter()
                 .enumerate()
@@ -877,15 +1185,20 @@ fn connect_regions(
                         && e.a != e.b
                         && !is_cc(e)
                         && (allow_zone || !touches_door_zone(e))
+                        && (allow_block || !is_block_pair(e))
                         && (!interior_only || !e.candidates.is_empty())
                         && window_allowed(rooms, corridor_id, e.a, e.b)
                 })
                 .map(|(i, _)| i)
         };
-        if let Some(i) = find_window(false, true)
-            .or_else(|| find_window(true, true))
-            .or_else(|| find_window(false, false))
-            .or_else(|| find_window(true, false))
+        if let Some(i) = find_window(false, true, false)
+            .or_else(|| find_window(true, true, false))
+            .or_else(|| find_window(false, false, false))
+            .or_else(|| find_window(true, false, false))
+            .or_else(|| find_window(false, true, true))
+            .or_else(|| find_window(true, true, true))
+            .or_else(|| find_window(false, false, true))
+            .or_else(|| find_window(true, false, true))
         {
             selected[i] = true;
             is_window[i] = true;
@@ -1621,12 +1934,13 @@ fn generate_maze_full(
     height: usize,
     rng: &mut impl Rng,
 ) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>, Vec<Room>) {
-    let (map, rooms, kinds, corridors, _) = generate_maze_full_annotated(width, height, rng);
+    let (map, rooms, kinds, corridors, _, _) = generate_maze_full_annotated(width, height, rng);
     (map, rooms, kinds, corridors)
 }
 
-/// `generate_maze_full` plus the floor's anomaly report (Issue #45),
-/// for tests that pin the anomaly distribution.
+/// `generate_maze_full` plus the floor's anomaly report (Issue #45)
+/// and block report (Issue #47), for tests that pin the anomaly
+/// distribution and the block formation.
 pub fn generate_maze_full_annotated(
     width: usize,
     height: usize,
@@ -1637,6 +1951,7 @@ pub fn generate_maze_full_annotated(
     Vec<FloorKind>,
     Vec<Room>,
     AnomalyReport,
+    BlockReport,
 ) {
     assert!(
         width >= 5 && height >= 5 && width % 2 == 1 && height % 2 == 1,
@@ -1644,7 +1959,7 @@ pub fn generate_maze_full_annotated(
     );
     let mut map = NobiscuitMap::new(width, height);
     let (mut rooms, corridors) = layout(width, height, rng);
-    assign_roles(&mut rooms, rng);
+    let blocks = assign_roles(&mut rooms, rng);
     let corridor_id = if corridors.is_empty() {
         None
     } else {
@@ -1660,7 +1975,7 @@ pub fn generate_maze_full_annotated(
             }
         }
     }
-    let report = connect_regions(&mut map, &rooms, &owner, corridor_id, rng);
+    let report = connect_regions(&mut map, &rooms, &owner, corridor_id, &blocks, rng);
     decorate_walls(&mut map, &owner, rng);
 
     let mut kinds = vec![FloorKind::Wood; width * height];
@@ -1671,7 +1986,7 @@ pub fn generate_maze_full_annotated(
             }
         }
     }
-    (map, rooms, kinds, corridors, report)
+    (map, rooms, kinds, corridors, report, blocks)
 }
 
 /// Simple entry point kept for tests and tooling; the game uses
@@ -2228,13 +2543,14 @@ fn generate_planned_floor(
     floor_shafts: &[ShaftOnFloor],
     rng: &mut impl Rng,
 ) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>, Vec<Room>) {
-    let (map, rooms, kinds, corridors, _) =
+    let (map, rooms, kinds, corridors, _, _) =
         generate_planned_floor_annotated(width, height, bands, floor_shafts, rng);
     (map, rooms, kinds, corridors)
 }
 
 /// `generate_planned_floor` plus the floor's anomaly report
-/// (Issue #45), for tests that pin the anomaly distribution.
+/// (Issue #45) and block report (Issue #47), for tests that pin the
+/// anomaly distribution and the block formation.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_planned_floor_annotated(
     width: usize,
@@ -2248,6 +2564,7 @@ pub fn generate_planned_floor_annotated(
     Vec<FloorKind>,
     Vec<Room>,
     AnomalyReport,
+    BlockReport,
 ) {
     let mut map = NobiscuitMap::new(width, height);
     let mut rooms: Vec<Room> = Vec::new();
@@ -2387,7 +2704,7 @@ pub fn generate_planned_floor_annotated(
         }
     }
 
-    assign_roles(&mut rooms, rng);
+    let blocks = assign_roles(&mut rooms, rng);
     let corridor_id = if corridors.is_empty() {
         None
     } else {
@@ -2421,7 +2738,7 @@ pub fn generate_planned_floor_annotated(
         };
         map.set(open_x, s.y, TILE_EMPTY);
     }
-    let report = connect_regions(&mut map, &rooms, &owner, corridor_id, rng);
+    let report = connect_regions(&mut map, &rooms, &owner, corridor_id, &blocks, rng);
     decorate_walls(&mut map, &owner, rng);
 
     let mut kinds = vec![FloorKind::Wood; width * height];
@@ -2440,7 +2757,7 @@ pub fn generate_planned_floor_annotated(
             }
         }
     }
-    (map, rooms, kinds, corridors, report)
+    (map, rooms, kinds, corridors, report, blocks)
 }
 
 /// Build the goal floor for the top level around its boundary staircase:
@@ -3081,7 +3398,8 @@ mod tests {
         let mut found = 0;
         for seed in 0..200u64 {
             let mut rng = StdRng::seed_from_u64(seed);
-            let (map, rooms, _, corridors, report) = generate_maze_full_annotated(31, 25, &mut rng);
+            let (map, rooms, _, corridors, report, _) =
+                generate_maze_full_annotated(31, 25, &mut rng);
             let Some(zone) = &report.door_zone else {
                 continue;
             };
@@ -3119,7 +3437,8 @@ mod tests {
         let mut found = 0;
         for seed in 0..200u64 {
             let mut rng = StdRng::seed_from_u64(seed);
-            let (map, rooms, _, corridors, report) = generate_maze_full_annotated(31, 25, &mut rng);
+            let (map, rooms, _, corridors, report, _) =
+                generate_maze_full_annotated(31, 25, &mut rng);
             let Some(run) = report.window_run else {
                 continue;
             };
@@ -3179,7 +3498,7 @@ mod tests {
     fn door_guarantee_lands_an_interior_door() {
         for seed in 0..1500u64 {
             let mut rng = StdRng::seed_from_u64(seed);
-            let (map, rooms, _, corridors, _) = generate_maze_full_annotated(15, 13, &mut rng);
+            let (map, rooms, _, corridors, _, _) = generate_maze_full_annotated(15, 13, &mut rng);
             if rooms.len() < 2 {
                 continue;
             }
@@ -3224,7 +3543,8 @@ mod tests {
         let mut run_pos = [0usize; 3];
         for seed in 0..1000u64 {
             let mut rng = StdRng::seed_from_u64(seed);
-            let (_, rooms, _, corridors, report) = generate_maze_full_annotated(31, 25, &mut rng);
+            let (_, rooms, _, corridors, report, _) =
+                generate_maze_full_annotated(31, 25, &mut rng);
             let mut has = false;
             if let Some(zone) = &report.door_zone {
                 dz += 1;
@@ -3398,6 +3718,288 @@ mod tests {
             assert!(
                 with_j * 4 >= floors * 3,
                 "planned {w}x{h}: junctions on only {with_j}/{floors} floors"
+            );
+        }
+    }
+    /// The opening tile on the shared wall between two rooms, if the
+    /// pair shares a wall and an opening was placed on it (Issue #47
+    /// test helper).
+    fn shared_wall_opening(
+        map: &NobiscuitMap,
+        rooms: &[Room],
+        a: usize,
+        b: usize,
+    ) -> Option<TileType> {
+        let (ra, rb) = (rooms[a], rooms[b]);
+        let mut cells: Vec<(usize, usize)> = Vec::new();
+        if rb.x == ra.x + ra.w + 1 || ra.x == rb.x + rb.w + 1 {
+            let wx = if rb.x == ra.x + ra.w + 1 {
+                ra.x + ra.w
+            } else {
+                rb.x + rb.w
+            };
+            let lo = ra.y.max(rb.y);
+            let hi = (ra.y + ra.h).min(rb.y + rb.h);
+            cells.extend((lo..hi).map(|y| (wx, y)));
+        }
+        if rb.y == ra.y + ra.h + 1 || ra.y == rb.y + rb.h + 1 {
+            let wy = if rb.y == ra.y + ra.h + 1 {
+                ra.y + ra.h
+            } else {
+                rb.y + rb.h
+            };
+            let lo = ra.x.max(rb.x);
+            let hi = (ra.x + ra.w).min(rb.x + rb.w);
+            cells.extend((lo..hi).map(|x| (x, wy)));
+        }
+        cells.iter().find_map(|&(x, y)| {
+            let t = map.get(x as i32, y as i32);
+            match t {
+                Some(
+                    TILE_DOOR_FUSUMA | TILE_DOOR_KITCHEN | TILE_DOOR_TOILET | TILE_DOOR_GENKAN
+                    | TILE_WINDOW_PASS,
+                ) => t,
+                _ => None,
+            }
+        })
+    }
+
+    /// Is the member set connected through `links` (an adjacency
+    /// predicate over member ids)?
+    fn members_connected(members: &[usize], links: impl Fn(usize, usize) -> bool) -> bool {
+        let mut seen = vec![members[0]];
+        let mut stack = vec![members[0]];
+        while let Some(n) = stack.pop() {
+            for &m in members {
+                if !seen.contains(&m) && links(n, m) {
+                    seen.push(m);
+                    stack.push(m);
+                }
+            }
+        }
+        seen.len() == members.len()
+    }
+
+    /// Issue #47: the water roles form one adjacent block per set —
+    /// kitchen, bath and toilet as a single connected cluster of
+    /// neighbouring rooms, joined room to room by doors of the
+    /// role-pair type, never by a window. No water room is left
+    /// scattered outside a block at these sizes, and blocks never
+    /// share a room.
+    #[test]
+    fn water_rooms_form_contiguous_blocks() {
+        for seed in 0..40u64 {
+            for &(w, h) in &[(31usize, 25usize), (61, 45)] {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let (map, rooms, _, _, _, blocks) = generate_maze_full_annotated(w, h, &mut rng);
+                // Blocks are disjoint.
+                let mut claimed: Vec<usize> = Vec::new();
+                for bl in &blocks.blocks {
+                    for &m in &bl.members {
+                        assert!(
+                            !claimed.contains(&m),
+                            "room {m} in two blocks seed={seed} {w}x{h}"
+                        );
+                        claimed.push(m);
+                    }
+                }
+                let water = blocks.all_of_kind(BlockKind::Water);
+                assert!(
+                    !water.is_empty(),
+                    "no water block formed seed={seed} {w}x{h}"
+                );
+                let mut in_water_block: Vec<usize> = Vec::new();
+                for bl in &water {
+                    assert_eq!(bl.members.len(), 3, "seed={seed} {w}x{h}");
+                    let mut roles: Vec<RoomRole> =
+                        bl.members.iter().map(|&i| rooms[i].role).collect();
+                    roles.sort_by_key(|r| format!("{r:?}"));
+                    assert_eq!(
+                        roles,
+                        [RoomRole::Bath, RoomRole::Kitchen, RoomRole::Toilet],
+                        "water block roles seed={seed} {w}x{h}"
+                    );
+                    // One connected cluster via shared walls.
+                    assert!(
+                        members_connected(&bl.members, |a, b| rooms_share_wall(
+                            &rooms[a], &rooms[b]
+                        )),
+                        "water block not contiguous seed={seed} {w}x{h}: {:?}",
+                        bl.members
+                    );
+                    // Joined room to room by doors: the door graph
+                    // over the members is connected, every opening
+                    // between members is the pair's door (never a
+                    // window), of the role-pair type.
+                    assert!(
+                        members_connected(&bl.members, |a, b| matches!(
+                            shared_wall_opening(&map, &rooms, a, b),
+                            Some(
+                                TILE_DOOR_FUSUMA
+                                    | TILE_DOOR_KITCHEN
+                                    | TILE_DOOR_TOILET
+                                    | TILE_DOOR_GENKAN
+                            )
+                        )),
+                        "water block not door-connected seed={seed} {w}x{h}: {:?}",
+                        bl.members
+                    );
+                    for x in 0..bl.members.len() {
+                        for y in x + 1..bl.members.len() {
+                            let (a, b) = (bl.members[x], bl.members[y]);
+                            if rooms_share_wall(&rooms[a], &rooms[b]) {
+                                let opening = shared_wall_opening(&map, &rooms, a, b);
+                                assert!(
+                                    matches!(
+                                        opening,
+                                        Some(
+                                            TILE_DOOR_FUSUMA
+                                                | TILE_DOOR_KITCHEN
+                                                | TILE_DOOR_TOILET
+                                                | TILE_DOOR_GENKAN
+                                        )
+                                    ),
+                                    "water block pair ({a},{b}) opening is {opening:?}                                      seed={seed} {w}x{h}"
+                                );
+                                assert_eq!(
+                                    opening,
+                                    Some(door_for(&rooms, None, a, b)),
+                                    "water block door type seed={seed} {w}x{h}"
+                                );
+                            }
+                        }
+                    }
+                    in_water_block.extend(&bl.members);
+                }
+                // Every water room belongs to a water block.
+                for (i, r) in rooms.iter().enumerate() {
+                    if matches!(
+                        r.role,
+                        RoomRole::Kitchen | RoomRole::Bath | RoomRole::Toilet
+                    ) {
+                        assert!(
+                            in_water_block.contains(&i),
+                            "scattered water room {i} seed={seed} {w}x{h}"
+                        );
+                    }
+                }
+                assert!(verify_connectivity(&map, w, h), "seed={seed} {w}x{h}");
+            }
+        }
+    }
+
+    /// Issue #47: the living block (living room + adjacent
+    /// continuation room) and the bedroom block (bedroom + small
+    /// adjacent closet room) form on the great majority of floors,
+    /// each joined by a door on the shared wall.
+    #[test]
+    fn living_and_bedroom_blocks_connect_by_doors() {
+        let (mut floors, mut living_seen, mut bedroom_seen) = (0usize, 0usize, 0usize);
+        for seed in 0..40u64 {
+            for &(w, h) in &[(31usize, 25usize), (61, 45)] {
+                floors += 1;
+                let mut rng = StdRng::seed_from_u64(seed);
+                let (map, rooms, kinds, _, _, blocks) =
+                    generate_maze_full_annotated(w, h, &mut rng);
+                if let Some(bl) = blocks.of_kind(BlockKind::Living) {
+                    living_seen += 1;
+                    assert_eq!(bl.members.len(), 2, "seed={seed} {w}x{h}");
+                    let living = rooms
+                        .iter()
+                        .position(|r| r.role == RoomRole::Living)
+                        .unwrap();
+                    assert!(bl.members.contains(&living), "seed={seed} {w}x{h}");
+                    let cont = bl.members.iter().copied().find(|&i| i != living).unwrap();
+                    assert_eq!(rooms[cont].role, RoomRole::Bedroom, "seed={seed} {w}x{h}");
+                    assert!(
+                        rooms_share_wall(&rooms[living], &rooms[cont]),
+                        "continuation room not adjacent seed={seed} {w}x{h}"
+                    );
+                    assert_eq!(
+                        shared_wall_opening(&map, &rooms, living, cont),
+                        Some(TILE_DOOR_FUSUMA),
+                        "living block door seed={seed} {w}x{h}"
+                    );
+                    // Both rooms are tatami-floored washitsu space.
+                    for &i in &bl.members {
+                        assert_eq!(
+                            kinds[rooms[i].y * w + rooms[i].x],
+                            FloorKind::Tatami,
+                            "seed={seed} {w}x{h}"
+                        );
+                    }
+                }
+                if let Some(bl) = blocks.of_kind(BlockKind::Bedroom) {
+                    bedroom_seen += 1;
+                    assert_eq!(bl.members.len(), 2, "seed={seed} {w}x{h}");
+                    let (a, b) = (bl.members[0], bl.members[1]);
+                    assert_eq!(rooms[a].role, RoomRole::Bedroom, "seed={seed} {w}x{h}");
+                    assert_eq!(rooms[b].role, RoomRole::Bedroom, "seed={seed} {w}x{h}");
+                    assert!(
+                        rooms_share_wall(&rooms[a], &rooms[b]),
+                        "bedroom block not adjacent seed={seed} {w}x{h}"
+                    );
+                    assert!(
+                        matches!(
+                            shared_wall_opening(&map, &rooms, a, b),
+                            Some(TILE_DOOR_FUSUMA)
+                        ),
+                        "bedroom block door seed={seed} {w}x{h}"
+                    );
+                    // The closet is the smaller of the pair and small
+                    // in absolute terms (a closet, not a second hall).
+                    let small = rooms[a].area().min(rooms[b].area());
+                    assert!(small <= 12, "closet too big ({small}) seed={seed} {w}x{h}");
+                }
+            }
+        }
+        assert!(
+            living_seen * 10 >= floors * 9,
+            "living blocks too rare: {living_seen}/{floors}"
+        );
+        assert!(
+            bedroom_seen * 10 >= floors * 9,
+            "bedroom blocks too rare: {bedroom_seen}/{floors}"
+        );
+    }
+
+    /// Issue #47 + the position principle from Issue #45: water block
+    /// anchors spread over the whole floor — no zone of the 3x3 grid
+    /// is starved or dominant, so a block's presence never reveals
+    /// where on the floor the player is. Measured on seed 0..24 at
+    /// the largest tier (about 19 water blocks per floor): every zone
+    /// held 8-15% of anchors.
+    #[test]
+    fn block_anchor_positions_spread_over_the_floor() {
+        let (w, h) = (121usize, 91usize);
+        let mut zones = [0usize; 9];
+        let mut total = 0usize;
+        for seed in 0..24u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, rooms, _, _, _, blocks) = generate_maze_full_annotated(w, h, &mut rng);
+            for bl in blocks.all_of_kind(BlockKind::Water) {
+                let cx = bl
+                    .members
+                    .iter()
+                    .map(|&i| rooms[i].x + rooms[i].w / 2)
+                    .sum::<usize>()
+                    / bl.members.len();
+                let cy = bl
+                    .members
+                    .iter()
+                    .map(|&i| rooms[i].y + rooms[i].h / 2)
+                    .sum::<usize>()
+                    / bl.members.len();
+                zones[(cy * 3 / h) * 3 + (cx * 3 / w)] += 1;
+                total += 1;
+            }
+        }
+        assert!(total >= 300, "too few water blocks sampled: {total}");
+        for (zone, &count) in zones.iter().enumerate() {
+            let share = count as f64 / total as f64;
+            assert!(
+                (0.03..=0.25).contains(&share),
+                "zone {zone} holds {share:.2} of water block anchors (zones: {zones:?})"
             );
         }
     }
