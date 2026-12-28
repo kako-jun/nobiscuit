@@ -1,4 +1,5 @@
 mod game;
+mod heights;
 mod input;
 mod maze;
 mod minimap;
@@ -13,7 +14,7 @@ mod windows;
 use rand::{SeedableRng, rngs::StdRng};
 use std::time::{Duration, Instant};
 
-use termray::{Color, FlatHeightMap, Framebuffer, TileMap, render_floor_ceiling, render_walls};
+use termray::{Color, Framebuffer, TileMap, render_floor_ceiling, render_walls};
 
 use crate::game::{EndingPhase, FADE_DURATION, GamePhase, GameState, World};
 use crate::input::{GameInput, poll_input};
@@ -24,6 +25,23 @@ use crate::textures::NobiscuitTextures;
 const MAX_DEPTH: f64 = 20.0;
 const TARGET_FPS: u64 = 30;
 const FRAME_DURATION: Duration = Duration::from_millis(1000 / TARGET_FPS);
+
+/// Take one grid step, forward or backward. The world resolves the step;
+/// when it crosses a staircase to the adjacent floor, the current floor
+/// switches at the moment the step begins, so the slide animation, the
+/// position and the facing all stay continuous (Issue #30).
+fn try_step(world: &mut World, player: &mut Player, backward: bool) {
+    let (gx, gy) = player.grid_pos();
+    let (dx, dy) = if backward {
+        player.backward_delta()
+    } else {
+        player.forward_delta()
+    };
+    if let Some((floor, nx, ny)) = world.resolve_move(gx, gy, dx, dy) {
+        world.current_floor = floor;
+        player.start_move(nx, ny);
+    }
+}
 
 fn main() {
     let mut term = TerminalRenderer::new();
@@ -128,8 +146,27 @@ fn main() {
                         _ => {}
                     }
 
-                    // Update player
-                    player.update(input.as_ref(), world.current_map(), dt);
+                    // Advance the player animation; the eye height follows
+                    // the floor (flat rooms, staircase slopes) underneath.
+                    let heights = world.current_height_map();
+                    player.advance(dt, &heights);
+
+                    // Start a new step/turn when idle. Steps are resolved
+                    // by the world, which may carry the player through a
+                    // staircase onto the adjacent floor (Issue #30).
+                    if player.is_idle() {
+                        match &input {
+                            Some(GameInput::TurnLeft) => player.start_turn(true),
+                            Some(GameInput::TurnRight) => player.start_turn(false),
+                            Some(GameInput::MoveForward) => {
+                                try_step(&mut world, &mut player, false)
+                            }
+                            Some(GameInput::MoveBackward) => {
+                                try_step(&mut world, &mut player, true)
+                            }
+                            _ => {}
+                        }
+                    }
 
                     // Update fog of war
                     let map_w = world.current_map().width();
@@ -142,18 +179,8 @@ fn main() {
                         map_h,
                     );
 
-                    // Update game state (hunger, pickups, stairs)
+                    // Update game state (hunger, pickups, doors)
                     state.update(&mut world, player.camera.x, player.camera.y, dt);
-
-                    // Handle floor transition
-                    if let Some(transition) = state.floor_transition.take() {
-                        // Restore all open doors on the current floor before switching
-                        state.restore_all_doors(&mut world);
-                        let (nx, ny) =
-                            world.change_floor(transition.target_floor, transition.direction);
-                        player.teleport(nx, ny);
-                        state.mark_on_stair();
-                    }
                 } else {
                     // Dead or escaped: advance ending phases
                     match state.ending_phase {
@@ -231,6 +258,7 @@ fn main() {
                     _ => {
                         // Normal 3D rendering (also used during FadeOut)
                         let current_map = world.current_map();
+                        let heights = world.current_height_map();
                         let num_rays = fb.width();
                         let rays = player
                             .camera
@@ -241,31 +269,24 @@ fn main() {
                             current_map.width(),
                         );
 
-                        // Floor and ceiling
+                        // Floor and ceiling (staircase slopes included)
                         render_floor_ceiling(
                             &mut fb,
                             &rays,
                             &tex,
-                            &FlatHeightMap,
+                            &heights,
                             &player.camera,
                             MAX_DEPTH,
                         );
 
                         // Walls
-                        render_walls(
-                            &mut fb,
-                            &rays,
-                            &tex,
-                            &FlatHeightMap,
-                            &player.camera,
-                            MAX_DEPTH,
-                        );
+                        render_walls(&mut fb, &rays, &tex, &heights, &player.camera, MAX_DEPTH);
 
-                        // Sprites (biscuits + goal + stairs)
+                        // Sprites (biscuits + goal + furniture)
                         let projected = termray::project_sprites(
                             world.current_sprites(),
                             &player.camera,
-                            &FlatHeightMap,
+                            &heights,
                             fb.width(),
                             fb.height(),
                         );

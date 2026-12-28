@@ -1,10 +1,11 @@
 use termray::{Sprite, TileMap};
 
-use crate::maze::RoomRole;
+use crate::heights::NobiscuitHeightMap;
+use crate::maze::{RoomRole, ShaftOnFloor, StairEnd, WorldPlan};
 use crate::nobiscuit_map::NobiscuitMap;
 use crate::tiles::{
     FloorKind, TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_EMPTY,
-    TILE_GOAL, TILE_STAIRS_DOWN, TILE_STAIRS_UP,
+    TILE_GOAL,
 };
 use rand::Rng;
 use rand::seq::SliceRandom;
@@ -70,19 +71,19 @@ pub const FADE_DURATION: f64 = 3.0;
 
 pub const SPRITE_BISCUIT: u8 = 1;
 pub const SPRITE_GOAL: u8 = 2;
-pub const SPRITE_STAIRS_UP: u8 = 3;
-pub const SPRITE_STAIRS_DOWN: u8 = 4;
 pub const SPRITE_DESK: u8 = 5;
 pub const SPRITE_TANSU: u8 = 6;
 pub const SPRITE_TV: u8 = 7;
 pub const SPRITE_FRIDGE: u8 = 8;
 
-/// A floor in the world: its map, its sprites and the per-cell floor
-/// materials implied by the room roles (Issue #38).
+/// A floor in the world: its map, its sprites, the per-cell floor
+/// materials implied by the room roles (Issue #38), and the staircases
+/// touching it (Issue #30).
 pub struct Floor {
     pub map: NobiscuitMap,
     pub sprites: Vec<Sprite>,
     pub floor_kinds: Rc<Vec<FloorKind>>,
+    pub shafts: Vec<ShaftOnFloor>,
 }
 
 /// Multiple floors connected by stairs
@@ -92,19 +93,23 @@ pub struct World {
 }
 
 impl World {
-    /// Generate a world with multiple floors
+    /// Generate a world with multiple floors. The stair plan is decided
+    /// first (Issue #30), so every pair of adjacent floors shares the same
+    /// staircase footprint at the same (x, y).
     pub fn new(num_floors: usize, maze_w: usize, maze_h: usize, rng: &mut impl Rng) -> Self {
+        let plan = WorldPlan::new(maze_w, maze_h, num_floors, rng);
         let mut floors = Vec::new();
 
         for i in 0..num_floors {
-            let (map, rooms, floor_kinds) =
-                maze::generate_floor_full(maze_w, maze_h, i, num_floors, rng);
+            let (map, rooms, floor_kinds, shafts) =
+                maze::generate_floor_full(maze_w, maze_h, i, num_floors, &plan, rng);
             let mut sprites = place_floor_items(&map, i == 0, rng);
             place_furniture(&map, &rooms, &mut sprites, rng);
             floors.push(Floor {
                 map,
                 sprites,
                 floor_kinds: Rc::new(floor_kinds),
+                shafts,
             });
         }
 
@@ -114,17 +119,13 @@ impl World {
         }
     }
 
-    /// Ordinary ground floors start at (1,1); a one-floor world starts at the
-    /// entrance stair of its centered goal template instead.
+    /// Ordinary ground floors start at (1,1); a one-floor world starts on
+    /// the top landing of its goal floor's staircase instead.
     pub fn start_position(&self) -> (f64, f64) {
         if self.floors.len() == 1 {
-            let map = &self.floors[0].map;
-            for y in 0..map.height() {
-                for x in 0..map.width() {
-                    if map.get(x as i32, y as i32) == Some(TILE_STAIRS_DOWN) {
-                        return (x as f64 + 0.5, y as f64 + 0.5);
-                    }
-                }
+            if let Some(sof) = self.floors[0].shafts.first() {
+                let s = &sof.shaft;
+                return (s.top_col() as f64 + 0.5, s.y as f64 + 0.5);
             }
         }
         (1.5, 1.5)
@@ -150,70 +151,55 @@ impl World {
         &mut self.floors[self.current_floor].sprites
     }
 
-    /// Check if player is on stairs; return new floor index if so
-    pub fn check_stairs(&self, player_x: f64, player_y: f64) -> Option<StairTransition> {
-        let px = player_x as i32;
-        let py = player_y as i32;
-        let tile = self.current_map().get(px, py)?;
-
-        match tile {
-            TILE_STAIRS_UP if self.current_floor < self.floors.len() - 1 => Some(StairTransition {
-                target_floor: self.current_floor + 1,
-                direction: StairDirection::Up,
-            }),
-            TILE_STAIRS_DOWN if self.current_floor > 0 => Some(StairTransition {
-                target_floor: self.current_floor - 1,
-                direction: StairDirection::Down,
-            }),
-            _ => None,
-        }
+    /// Height map of the given floor (its staircases as slopes).
+    pub fn height_map(&self, floor: usize) -> NobiscuitHeightMap {
+        NobiscuitHeightMap::new(self.floors[floor].shafts.clone())
     }
 
-    /// Move player to a different floor. Returns the spawn position on the new floor.
+    pub fn current_height_map(&self) -> NobiscuitHeightMap {
+        self.height_map(self.current_floor)
+    }
+
+    /// Resolve one grid step from (x, y) in direction (dx, dy) to
+    /// (floor, x, y) — position-driven floor movement (Issue #30).
     ///
-    /// Finds the matching stair within the destination floor's connected plan.
-    pub fn change_floor(&mut self, target_floor: usize, direction: StairDirection) -> (f64, f64) {
-        self.current_floor = target_floor;
-
-        // Find the matching stairs on the new floor (first match wins)
-        let target_tile = match direction {
-            StairDirection::Up => TILE_STAIRS_DOWN, // came up, so land on down-stairs
-            StairDirection::Down => TILE_STAIRS_UP, // went down, land on up-stairs
-        };
-
-        let map = &self.floors[target_floor].map;
-        for y in 0..map.height() {
-            for x in 0..map.width() {
-                if map.get(x as i32, y as i32) == Some(target_tile) {
-                    return (x as f64 + 0.5, y as f64 + 0.5);
-                }
+    /// A step within the current floor is used whenever the target cell is
+    /// walkable there. Only when it is solid may the step cross to the
+    /// adjacent floor, and only through a staircase: the current cell or
+    /// the target cell must belong to that boundary's shaft footprint, and
+    /// the target must be walkable on the other floor. There is no
+    /// trigger, no first-match landing search and no fallback — a wall
+    /// that is not a staircase exit simply blocks the step. Turning around
+    /// anywhere on a staircase and walking back works through the same
+    /// rule in reverse.
+    pub fn resolve_move(&self, x: i32, y: i32, dx: i32, dy: i32) -> Option<(usize, i32, i32)> {
+        let (tx, ty) = (x + dx, y + dy);
+        if !self.current_map().is_solid(tx, ty) {
+            return Some((self.current_floor, tx, ty));
+        }
+        for sof in &self.floors[self.current_floor].shafts {
+            let neighbor = match sof.end {
+                StairEnd::Lower => self.current_floor + 1,
+                StairEnd::Upper => match self.current_floor.checked_sub(1) {
+                    Some(n) => n,
+                    None => continue,
+                },
+            };
+            if neighbor >= self.floors.len() {
+                continue;
+            }
+            let in_shaft = |cx: i32, cy: i32| {
+                cx >= 0 && cy >= 0 && sof.shaft.contains(cx as usize, cy as usize)
+            };
+            if (in_shaft(x, y) || in_shaft(tx, ty)) && !self.floors[neighbor].map.is_solid(tx, ty) {
+                return Some((neighbor, tx, ty));
             }
         }
-
-        // Fallback: find any walkable cell
-        for y in 1..map.height() - 1 {
-            for x in 1..map.width() - 1 {
-                if map.get(x as i32, y as i32) == Some(TILE_EMPTY) {
-                    return (x as f64 + 0.5, y as f64 + 0.5);
-                }
-            }
-        }
-        (1.5, 1.5)
+        None
     }
 }
 
-pub struct StairTransition {
-    pub target_floor: usize,
-    pub direction: StairDirection,
-}
-
-#[derive(Clone, Copy)]
-pub enum StairDirection {
-    Up,
-    Down,
-}
-
-/// Place biscuits, goal sprite, and stair sprites on a floor
+/// Place biscuits and the goal sprite on a floor
 fn place_floor_items(map: &dyn TileMap, is_ground_floor: bool, rng: &mut impl Rng) -> Vec<Sprite> {
     let mut sprites = Vec::new();
     let mut empties: Vec<(usize, usize)> = Vec::new();
@@ -231,20 +217,8 @@ fn place_floor_items(map: &dyn TileMap, is_ground_floor: bool, rng: &mut impl Rn
                 TILE_GOAL => {
                     goal_pos = Some((x, y));
                 }
-                TILE_STAIRS_UP => {
-                    sprites.push(Sprite {
-                        x: x as f64 + 0.5,
-                        y: y as f64 + 0.5,
-                        sprite_type: SPRITE_STAIRS_UP,
-                    });
-                }
-                TILE_STAIRS_DOWN => {
-                    sprites.push(Sprite {
-                        x: x as f64 + 0.5,
-                        y: y as f64 + 0.5,
-                        sprite_type: SPRITE_STAIRS_DOWN,
-                    });
-                }
+                // Staircase cells get no arrow sprites (Issue #30): the
+                // staircase is real geometry now, not a marker.
                 _ => {}
             }
         }
@@ -365,11 +339,10 @@ pub struct GameState {
     pub is_alive: bool,
     pub escaped: bool,
     pub message: Option<(String, f64)>, // (text, remaining seconds)
-    pub floor_transition: Option<StairTransition>,
-    /// Prevent stair re-trigger: true while player is still on the stair tile they arrived on
-    on_stair_tile: bool,
-    /// Doors that are currently open: (x, y) -> original door tile type
-    open_doors: HashMap<(usize, usize), u8>,
+    /// Doors that are currently open, keyed by (floor, x, y) so a door's
+    /// state belongs to its own floor (Issue #30: the old (x, y) key let
+    /// one floor's open doors corrupt another floor's map).
+    open_doors: HashMap<(usize, usize, usize), u8>,
     /// Remaining seconds for timed minimap display. <= 0 means hidden.
     pub minimap_timer: f64,
     /// True during biscuit reveal-all flash (fog of war ignored)
@@ -398,8 +371,6 @@ impl GameState {
             is_alive: true,
             escaped: false,
             message: None,
-            floor_transition: None,
-            on_stair_tile: false,
             open_doors: HashMap::new(),
             minimap_timer: 0.0,
             minimap_reveal_all: false,
@@ -467,22 +438,7 @@ impl GameState {
         }
     }
 
-    /// Called after a floor transition completes to arm the bounce guard
-    pub fn mark_on_stair(&mut self) {
-        self.on_stair_tile = true;
-    }
-
-    /// Restore all open doors on the current floor and clear the tracking map.
-    /// Must be called before changing floors to avoid corrupting the new floor's map.
-    pub fn restore_all_doors(&mut self, world: &mut World) {
-        for ((x, y), original_tile) in self.open_doors.drain() {
-            if world.current_map().get(x as i32, y as i32) == Some(TILE_EMPTY) {
-                world.current_map_mut().set(x, y, original_tile);
-            }
-        }
-    }
-
-    /// Update hunger, check biscuit pickup, check goal, check stairs
+    /// Update hunger, check biscuit pickup, check goal, update doors
     pub fn update(&mut self, world: &mut World, player_x: f64, player_y: f64, dt: f64) {
         if !self.is_alive || self.escaped {
             return;
@@ -512,9 +468,10 @@ impl GameState {
             }
         }
 
-        // Auto-open doors adjacent to player
+        // Auto-open doors adjacent to player (on the player's floor)
         let px_i = player_x as usize;
         let py_i = player_y as usize;
+        let floor = world.current_floor;
         let door_tiles = [
             TILE_DOOR_FUSUMA,
             TILE_DOOR_KITCHEN,
@@ -527,48 +484,33 @@ impl GameState {
             if let Some(tile) = world.current_map().get(nx, ny) {
                 if door_tiles.contains(&tile) {
                     let pos = (nx as usize, ny as usize);
-                    self.open_doors.insert(pos, tile);
+                    self.open_doors.insert((floor, pos.0, pos.1), tile);
                     world.current_map_mut().set(pos.0, pos.1, TILE_EMPTY);
                 }
             }
         }
 
-        // Auto-close doors that are far from player (manhattan distance >= 3)
-        let close_list: Vec<(usize, usize)> = self
+        // Auto-close doors that are far from player (manhattan distance >= 3).
+        // Only the current floor's doors are touched; other floors keep
+        // their own door state until the player returns.
+        let close_list: Vec<(usize, usize, usize)> = self
             .open_doors
             .keys()
-            .filter(|&&(dx, dy)| {
-                let dist = (dx as i32 - px_i as i32).unsigned_abs()
-                    + (dy as i32 - py_i as i32).unsigned_abs();
-                dist >= 3
+            .filter(|&&(df, dx, dy)| {
+                df == floor
+                    && (dx as i32 - px_i as i32).unsigned_abs()
+                        + (dy as i32 - py_i as i32).unsigned_abs()
+                        >= 3
             })
             .copied()
             .collect();
-        for pos in close_list {
-            if let Some(original_tile) = self.open_doors.remove(&pos) {
+        for key in close_list {
+            if let Some(original_tile) = self.open_doors.remove(&key) {
+                let (_, x, y) = key;
                 // Only restore if the cell is still empty (no sprite/item placed there)
-                if world.current_map().get(pos.0 as i32, pos.1 as i32) == Some(TILE_EMPTY) {
-                    world.current_map_mut().set(pos.0, pos.1, original_tile);
+                if world.current_map().get(x as i32, y as i32) == Some(TILE_EMPTY) {
+                    world.current_map_mut().set(x, y, original_tile);
                 }
-            }
-        }
-
-        // Check stairs (with bounce guard)
-        let currently_on_stair = world.check_stairs(player_x, player_y).is_some();
-        if self.on_stair_tile && !currently_on_stair {
-            // Player stepped off the arrival stair — re-enable stair detection
-            self.on_stair_tile = false;
-        }
-
-        if self.floor_transition.is_none() && !self.on_stair_tile {
-            if let Some(transition) = world.check_stairs(player_x, player_y) {
-                let msg = match transition.direction {
-                    StairDirection::Up => "Going up...".to_string(),
-                    StairDirection::Down => "Going down...".to_string(),
-                };
-                self.message = Some((msg, 2.0));
-                self.floor_transition = Some(transition);
-                return;
             }
         }
 

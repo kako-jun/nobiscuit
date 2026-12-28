@@ -57,10 +57,11 @@ trait objects instead of hard-coded styling. nobiscuit implements them on its
 
 ```rust
 // termray 0.3: wall/floor renderers take a HeightMap + Camera.
-// nobiscuit is a tile-flat world, so we pass &FlatHeightMap everywhere.
-render_walls(fb, rays, &wall_texturer, &FlatHeightMap, camera, max_depth)
-render_floor_ceiling(fb, rays, &floor_texturer, &FlatHeightMap, camera, max_depth)
-project_sprites(sprites, camera, &FlatHeightMap, screen_width, screen_height) -> Vec<SpriteRenderResult>
+// nobiscuit passes the current floor's NobiscuitHeightMap (flat except on
+// staircase runs, where floor and ceiling rise together — #30).
+render_walls(fb, rays, &wall_texturer, &heights, camera, max_depth)
+render_floor_ceiling(fb, rays, &floor_texturer, &heights, camera, max_depth)
+project_sprites(sprites, camera, &heights, screen_width, screen_height) -> Vec<SpriteRenderResult>
 render_sprites(fb, projected, rays, &sprite_art, max_depth)
 ```
 
@@ -115,7 +116,8 @@ const TILE_WINDOW_PASS:  u8 = 12;
 | Room interior | Width 3–5, height 3–4 cells (2 for corridor-band side rooms) | Scale set by the owner's 2026-12-28 ruling (Nobi-house likeness over Issue #4's original dimensions); axes segmented by random compositions of pitches 4–6 (width) / 4–5 (height) so smaller rooms occur; rooms are structured with tatami modules and role furniture so they do not read as empty halls |
 | Room roles | 1 genkan, 1 living, water set (toilet/bath/kitchen), rest bedrooms | Assigned per floor; extra water sets every 24 rooms. Roles decide door type and floor material |
 | Main corridor | Width 2, partial span | Reserved band covering part of the floor (not wall to wall); at least two room entrances on each side on standard maps |
-| Shared-wall openings | 1 per region pair | Jambs preserved; opening type is consistent (door<->door, window<->window, never mixed) |
+| Shared-wall openings | 1 per region pair | Jambs preserved; opening type is consistent (door<->door, window<->window, stairs<->stairs, never mixed) |
+| Staircases | Straight run: landing + 4 steps + landing (2 steps on small maps), 2 rows wide | One per floor boundary, footprint identical (x, y, direction) on both floors; planned world-wide before floor generation (WorldPlan) and reserved as a band; floor height rises 0→1 across the run via HeightMap, ceiling follows; floor switching is position-driven while walking the run — no teleport trigger |
 | Extra loop connections | ~30% | Dead-end regions get a second opening first; loops between living/bedroom space may be windows |
 | Connectivity | Verified in all builds | On failure, regenerate with the advanced rng stream (seed-advance fallback), up to 100 attempts |
 | Floor materials | Tatami / Wood / Water / Stone | Derived from room roles; carried per floor alongside the map |
@@ -129,8 +131,8 @@ const TILE_WINDOW_PASS:  u8 = 12;
 | 2 | TILE_VOID | Yes* | Non-existent cell (not wall, not floor). Rays return `Some(RayHit{tile: TILE_VOID})` — no wall, floor, or ceiling drawn (column stays black). termray-reserved |
 | 3 | TILE_GOAL | No | Exit marker |
 | 4 | TILE_WINDOW | Yes | Glass pane with wooden frame. Upper/lower 15% are wall texture. No longer placed decoratively on interior walls (#38); pass-through windows use TILE_WINDOW_PASS |
-| 5 | TILE_STAIRS_UP | No | Stairs to upper floor |
-| 6 | TILE_STAIRS_DOWN | No | Stairs to lower floor |
+| 5 | TILE_STAIRS_UP | No | One cell of an up-staircase run (footprint shared with the floor above, #30) |
+| 6 | TILE_STAIRS_DOWN | No | One cell of a down-staircase run (footprint shared with the floor below, #30) |
 | 7 | TILE_DOOR_FUSUMA | Yes** | Fusuma (sliding paper door). White washi + metal pull |
 | 8 | TILE_DOOR_KITCHEN | Yes** | Kitchen door. Wood grain + doorknob |
 | 9 | TILE_DOOR_TOILET | Yes** | Toilet door. Dark wood + frosted glass window |
@@ -148,8 +150,8 @@ const TILE_WINDOW_PASS:  u8 = 12;
 |---|---|---|---|---|
 | 1 | SPRITE_BISCUIT | Round cookie (8x7 AA) | 0.25 | Floor level |
 | 2 | SPRITE_GOAL | Sphere with highlight (8x7 AA) | 0.25 | Floating |
-| 3 | SPRITE_STAIRS_UP | Upward arrow (6x6 AA) | 0.3 | Floor level |
-| 4 | SPRITE_STAIRS_DOWN | Downward arrow (6x6 AA) | 0.3 | Floor level |
+| 3 | — | Removed in #30 (stair arrow sprites; staircases are real geometry now) | — | — |
+| 4 | — | Removed in #30 | — | — |
 | 5 | SPRITE_DESK | Desk (8x7 AA) | 0.45 | Living rooms and bedrooms (role furniture, #38) |
 | 6 | SPRITE_TANSU | Chest of drawers (8x7 AA) | 0.8 | Bedrooms (role furniture, #38) |
 | 7 | SPRITE_TV | Television (8x7 AA) | 0.5 | Living room (role furniture, #38) |
@@ -170,7 +172,7 @@ const TILE_WINDOW_PASS:  u8 = 12;
 ## Reproducible Start
 
 - `NOBISCUIT_SEED`: u64 seed for the random stream. Unset/invalid selects a random seed. The same seed/spins reproduce the first world each launch; placeholder generation uses a separate stream.
-- Initial spawn: ordinary ground floors use (1.5, 1.5); a single-floor world uses the centered goal template’s entrance stair. Both lottery and direct entry use the same selection.
+- Initial spawn: ordinary ground floors use (1.5, 1.5); a single-floor world starts on the goal floor's stairwell top landing. Both lottery and direct entry use the same selection.
 - `NOBISCUIT_SPINS`: positive u32; skip the initial lottery at this spin count. Unset/invalid/zero retains the lottery.
 - 1–2 spins produce the fixed goal floor only; use ≥3 to inspect generated house plans.
 - Retry keeps the random stream and returns to the lottery.
