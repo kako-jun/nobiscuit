@@ -70,7 +70,7 @@ pub fn render_minimap(
             // grayscale palette whose values are spaced far apart.
             // Blending at MINIMAP_ALPHA shrinks any palette gap to
             // 0.4x, so only the widest gap is *guaranteed* to cross a
-            // tone band on every background — wall (30) vs floor
+            // tone band over any common background — wall (30) vs floor
             // (175) — which keeps the map's structure readable. The
             // remaining kinds are ordered by brightness (goal
             // brightest, then shoji / window-pass / fusuma, stairs
@@ -127,8 +127,8 @@ pub fn render_minimap(
     // mode the palette colour is pure black and the direction line
     // below is pure white; both blend at alpha 0.8, so they are not
     // literally solid in the output, but they stay the darkest /
-    // brightest marks on the map and survive the tone pass by
-    // brightness and shape, not by hue (Issue #46).
+    // brightest marks in their neighbourhood and survive the tone
+    // pass by brightness and shape, not by hue (Issue #46).
     let px = offset_x + (player_x * MINIMAP_SCALE as f64) as usize;
     let py = offset_y + (player_y * MINIMAP_SCALE as f64) as usize;
     let player_color = if comic {

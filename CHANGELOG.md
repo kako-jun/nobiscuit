@@ -37,8 +37,9 @@ All notable changes to nobiscuit are documented in this file. The format is base
   post-processed — luminance is quantised into 6 brightness bands,
   each drawn at a fixed ink density with a 4x4 Bayer halftone, so
   the 3D view, minimap and HUD all become manga tones at once.
-  Walls, floors and doors stay distinguishable by tone band, and
-  colour-coded UI remains readable: the hunger bar by length and
+  In the 3D view, walls, floors and doors stay distinguishable by
+  tone band, and colour-coded UI remains readable: the hunger bar
+  by length and
   band, and the minimap via a comic-mode grayscale palette whose
   wall/floor gap still separates after the blend, with the other
   tile kinds brightness-ordered and the markers at the extremes.
