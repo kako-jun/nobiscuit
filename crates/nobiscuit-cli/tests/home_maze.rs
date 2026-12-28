@@ -1971,7 +1971,7 @@ fn minimap_marker_wraps_to_the_opposite_edge() {
     }
     let render = |px: f64| {
         let mut fb = Framebuffer::new(60, 30);
-        minimap::render_minimap(&mut fb, &m, px, 3.5, 0.0, &[], true, true);
+        minimap::render_minimap(&mut fb, &m, px, 3.5, 0.0, &[], true, true, false);
         fb
     };
     let at_west = render(0.5);
