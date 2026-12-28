@@ -6,6 +6,31 @@ All notable changes to nobiscuit are documented in this file. The format is base
 
 ## [Unreleased]
 
+### Changed
+- Textures reproduced from the anime Nobi house interiors (#10):
+  the procedural textures were refined per surface instead of
+  switching to image files — at this renderer's half-block
+  resolution, pattern scale in code reproduces the materials more
+  cleanly than sampled images. Walls gain a fine sunakabe (sand
+  plaster) speckle; tatami keeps its dark-green heri cloth on the
+  two long edges only (the short edges are plain seams) over an
+  igusa weave, instead of a four-sided tile grid; corridor boards
+  are four wide boards per cell, continuous across cell borders,
+  with grain streaks and one staggered cross joint per board; the
+  genkan sanwado is large two-cell mortar slabs with speckle and
+  stone flecks; wet-area floors are two smaller tiles per cell; the
+  ceiling is a pale board ceiling (half-cell boards, faint seams).
+  Board seam lines run continuously across cell borders (board
+  tone, grain phase and cross joints are per-cell).
+  Fusuma gain a full dark-wood frame and a dark-bronze hikite pull
+  near the meeting stile (the centred gold plaque is gone); the
+  kitchen door gains two moulded panels and a round knob; the
+  toilet door's frosted window gains a frame and centre mullion
+  over a moulded panel and knob; the genkan door is four planks
+  with an iron pull handle; shoji gain a koshi-ita wooden board at
+  the bottom; window glass grades from pale sky to a hint of
+  garden green.
+
 ### Added
 - Room blocks (#47): role sets are placed as spatial blocks —
   composed parts of the house — instead of being scattered room by
