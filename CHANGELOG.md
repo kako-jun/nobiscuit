@@ -12,13 +12,13 @@ All notable changes to nobiscuit are documented in this file. The format is base
   carry a cluster of 2–4 staircases instead of one — same slot band
   and direction, a real room in every gap, each shaft an ordinary
   #30 staircase with an identical footprint on both floors (measured
-  on 3.3% of eligible boundaries at 31x25; the goal boundary always
+  on 3.9% of eligible boundaries at 31x25; the goal boundary always
   stays single). Each floor independently rolls 5% for a door zone —
   a region plus its wall neighbours whose shared openings are all
   doors, placed nearest-first so doors land beside doors in runs
-  (measured on 3.8% of floors) — and 5% for a window run, one
+  (measured on 3.5% of floors) — and 5% for a window run, one
   straight interior wall line whose window-eligible pairs all open
-  as pass-through windows (measured on 6.3% of floors). About 15% of
+  as pass-through windows (measured on 4.2% of floors). About 14% of
   floors show some anomaly. Placement is uniform-random — anchor
   region, wall line and shaft slack are never derived from position —
   so an anomaly never tells the player where in the house they are;
@@ -32,7 +32,15 @@ All notable changes to nobiscuit are documented in this file. The format is base
   pair (no interior door in the flat projection) or by a door the
   pillar repair later removed — guarantees now prefer interior-wall
   pairs and the repair never removes a floor's last interior
-  room-to-room door. Seed-42 biscuit totals shift again with the new
+  room-to-room door. Review hardened three more points: the cluster
+  slack is spread as a uniform random composition over all gaps
+  (sequential draws from the remainder favoured the west gaps —
+  measured gap means are now equal), anomaly edges count toward the
+  dead-end rescue's degree table, and a never-reached
+  demote-a-window rescue in the door guarantee was removed in
+  favour of a sweep test that pins the interior-door outcome
+  (mutation-verified: 15x13 seeds 171/380/500 fail without the
+  interior-pair preference). Seed-42 biscuit totals shift again with the new
   rng draws (189 -> 187, 1,688 -> 1,716, 4,029 -> 4,039); the
   density taper is unchanged.
 

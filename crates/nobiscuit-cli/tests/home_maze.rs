@@ -511,6 +511,12 @@ fn anomaly_pinned_encounters_match_world_floors() {
         "seed 1 replication diverged from World::new"
     );
     let zone = report.door_zone.expect("seed 1 floor 0 grows a door zone");
+    assert_eq!(
+        zone,
+        vec![0, 3, 4, 6, 30],
+        "seed 1 door zone regions moved (the zone straddles the seam: \
+         region 0 at the west edge, 3/4/6 at the east, 30 the corridor)"
+    );
     let owner = owner_of(&rooms, &corridors);
     let mut zone_doors = 0;
     for y in 1..24usize {

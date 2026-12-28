@@ -3168,13 +3168,15 @@ mod tests {
 
     /// Regression (Issue #45 review): the room-to-room door guarantee
     /// must hold in the FINISHED map as an interior-wall door, not
-    /// just at selection time. Seed 39 at 15x13 once satisfied the
-    /// selection-time check with a seam-only pair while the flat
-    /// projection had no room-to-room door at all; reverting the
-    /// interior-pair preference in the guarantee makes this fail.
+    /// just at selection time — a seam-only pair can satisfy the
+    /// selection-time check while the flat projection has no
+    /// room-to-room door at all. Mutation-verified: with the
+    /// interior-pair preference reverted, seeds 171, 380, 500, 584,
+    /// 1209, 1250 and 1471 in this sweep produce floors with no
+    /// interior room-to-room door.
     #[test]
     fn door_guarantee_lands_an_interior_door() {
-        for seed in 0..60u64 {
+        for seed in 0..1500u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let (map, rooms, _, corridors, _) = generate_maze_full_annotated(15, 13, &mut rng);
             if rooms.len() < 2 {
@@ -3252,16 +3254,19 @@ mod tests {
                 any += 1;
             }
         }
+        // Bands are ~±45% around the measured values on this fixed
+        // seed set (door 35, window 42, any 75 per 1000): tight
+        // enough that halving a chance constant fails the test.
         assert!(
-            (0.015..=0.07).contains(&(dz as f64 / 1000.0)),
+            (0.022..=0.052).contains(&(dz as f64 / 1000.0)),
             "door zone rate {dz}/1000"
         );
         assert!(
-            (0.03..=0.11).contains(&(wr as f64 / 1000.0)),
+            (0.028..=0.062).contains(&(wr as f64 / 1000.0)),
             "window run rate {wr}/1000"
         );
         assert!(
-            (0.05..=0.17).contains(&(any as f64 / 1000.0)),
+            (0.05..=0.11).contains(&(any as f64 / 1000.0)),
             "any-anomaly rate {any}/1000"
         );
         for (name, thirds) in [
@@ -3308,8 +3313,10 @@ mod tests {
             }
         }
         let rate = multi as f64 / bounds as f64;
+        // Measured 31/800 on this fixed seed set; the band catches a
+        // halved or doubled ANOMALY_STAIRS_CHANCE.
         assert!(
-            (0.01..=0.08).contains(&rate),
+            (0.022..=0.06).contains(&rate),
             "multi-shaft boundary rate {multi}/{bounds}"
         );
         assert!(
