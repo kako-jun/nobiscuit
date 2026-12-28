@@ -1768,3 +1768,54 @@ fn minimap_marker_wraps_to_the_opposite_edge() {
         }
     }
 }
+
+#[test]
+fn modern_free_movement_wraps_across_the_seam() {
+    // Issue #44: modern free movement crosses the seam through the
+    // wrapped collision view, and the position canonicalises to the
+    // opposite edge (the player loop in main.rs sets wrap_dims from
+    // the world each frame; advance() does the folding).
+    let mut m = NobiscuitMap::new(9, 7);
+    for y in 0..7 {
+        for x in 0..9 {
+            m.set(x, y, TILE_EMPTY);
+        }
+    }
+    let mut world = game::World {
+        floors: vec![game::Floor {
+            map: m,
+            sprites: vec![],
+            floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 9 * 7]),
+            shafts: vec![],
+            torus: true,
+        }],
+        current_floor: 0,
+    };
+    let heights = heights::NobiscuitHeightMap::new(vec![], 9, 7);
+    let mut p = player::Player::new(1.5, 3.5);
+    p.set_mode(player::PlayerMode::Modern);
+    p.wrap_dims = world.torus_dims();
+    p.camera.angle = std::f64::consts::PI; // face west
+    // Walk west across the seam: 1.5 -> 0.5 (inside cell 0) -> wrap.
+    for _ in 0..8 {
+        world.free_move_axis(&mut p, -0.3, 0.0);
+        p.advance(0.016, &heights);
+    }
+    assert!(
+        p.camera.x > 7.0 && p.camera.x < 9.0,
+        "expected the position to wrap to the east edge, got x={}",
+        p.camera.x
+    );
+    assert_eq!(p.grid_pos().0, p.camera.x.floor() as i32);
+    // And back east across the same seam.
+    p.camera.angle = 0.0;
+    for _ in 0..8 {
+        world.free_move_axis(&mut p, 0.3, 0.0);
+        p.advance(0.016, &heights);
+    }
+    assert!(
+        p.camera.x > 0.0 && p.camera.x < 2.0,
+        "expected the position to wrap back to the west edge, got x={}",
+        p.camera.x
+    );
+}
