@@ -157,10 +157,11 @@ fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Option
             let len = (nseg * 2 / 3).max(2).min(nseg - 1);
             let mut start = rng.gen_range(0..=(nseg - len));
             let mut end = start + len - 1;
-            // Grow the span (without ever covering the whole band) until
-            // the corridor run is at least 9 cells long, where possible.
+            // Grow the span until the corridor run is at least 8 cells
+            // long, where possible — but never let it cover the whole
+            // band: at least one segment must stay a room.
             let span_len = |a: usize, b: usize| col_pitches[a..=b].iter().sum::<usize>() - 1;
-            while span_len(start, end) < 9 {
+            while span_len(start, end) < 8 && end - start + 1 < nseg - 1 {
                 if end + 1 < nseg {
                     end += 1;
                 } else if start > 0 {
@@ -1167,9 +1168,19 @@ mod tests {
         assert_eq!(door_for(&rooms, None, 4, 3), TILE_DOOR_TOILET);
         assert_eq!(door_for(&rooms, None, 2, 4), TILE_DOOR_KITCHEN);
         assert_eq!(door_for(&rooms, None, 1, 4), TILE_DOOR_FUSUMA);
+        // Corridor-facing doors: the corridor contributes no role, so the
+        // room side alone decides (region id rooms.len() is the corridor).
+        let hall = rooms.len();
+        assert_eq!(door_for(&rooms, Some(hall), 0, hall), TILE_DOOR_GENKAN);
+        assert_eq!(door_for(&rooms, Some(hall), hall, 3), TILE_DOOR_TOILET);
+        assert_eq!(door_for(&rooms, Some(hall), 2, hall), TILE_DOOR_KITCHEN);
+        assert_eq!(door_for(&rooms, Some(hall), hall, 4), TILE_DOOR_FUSUMA);
+        assert_eq!(door_for(&rooms, Some(hall), 1, hall), TILE_DOOR_FUSUMA);
         // Windows never serve water rooms or the genkan.
         assert!(window_allowed(&rooms, None, 1, 4));
         assert!(!window_allowed(&rooms, None, 2, 4));
         assert!(!window_allowed(&rooms, None, 0, 1));
+        assert!(window_allowed(&rooms, Some(hall), 4, hall));
+        assert!(!window_allowed(&rooms, Some(hall), 3, hall));
     }
 }

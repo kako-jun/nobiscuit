@@ -202,7 +202,7 @@ fn window_routes_exist_across_seeds() {
 #[test]
 fn corridor_is_width_two_with_doors_each_side() {
     samples(|m, r, seed, w, h| {
-        if w.min(h) < 19 || w.max(h) < 25 {
+        if w.min(h) < 13 || w.max(h) < 15 {
             return;
         }
         let l = labels(m, false);
@@ -222,7 +222,11 @@ fn corridor_is_width_two_with_doors_each_side() {
         // Issue #4 corridor width is 1-2: the reserved band is 2 cells
         // high and a long run, but it no longer spans wall to wall.
         assert_eq!(y1 - y0, 1, "corridor not 2 high seed={seed} {w}x{h}");
-        assert!(x1 - x0 + 1 >= 8, "corridor too short seed={seed} {w}x{h}");
+        let min_len = if w >= 19 { 8 } else { 7 };
+        assert!(
+            x1 - x0 + 1 >= min_len,
+            "corridor too short seed={seed} {w}x{h}"
+        );
         assert!(
             x0 > 1 || x1 < w - 2,
             "corridor still spans wall to wall seed={seed} {w}x{h}"
@@ -698,26 +702,26 @@ fn roles_present_and_doors_follow_roles() {
             for (a, b, t, _, _) in links(&m) {
                 let roles = [role_at(a), role_at(b)];
                 let expected = if roles.contains(&Some(RoomRole::Genkan)) {
-                    Some(TILE_DOOR_GENKAN)
+                    TILE_DOOR_GENKAN
                 } else if roles
                     .iter()
                     .any(|r| matches!(r, Some(RoomRole::Toilet) | Some(RoomRole::Bath)))
                 {
-                    Some(TILE_DOOR_TOILET)
+                    TILE_DOOR_TOILET
                 } else if roles.contains(&Some(RoomRole::Kitchen)) {
-                    Some(TILE_DOOR_KITCHEN)
-                } else if roles.iter().all(|r| r.is_some()) {
-                    Some(TILE_DOOR_FUSUMA)
+                    TILE_DOOR_KITCHEN
                 } else {
-                    None // corridor side: rule depends on the room side only
+                    // Includes corridor-facing doors: the corridor side
+                    // contributes no role (role_at is None), so the room
+                    // side's role alone decides — bedroom/living/corridor
+                    // pairs fall through to fusuma here.
+                    TILE_DOOR_FUSUMA
                 };
-                if let Some(expected) = expected {
-                    if door(t) {
-                        assert_eq!(
-                            t, expected,
-                            "door type mismatch seed={seed} {w}x{h} roles={roles:?}"
-                        );
-                    }
+                if door(t) {
+                    assert_eq!(
+                        t, expected,
+                        "door type mismatch seed={seed} {w}x{h} roles={roles:?}"
+                    );
                 }
                 if t == TILE_DOOR_GENKAN {
                     saw_genkan_door = true;
@@ -739,10 +743,12 @@ fn roles_present_and_doors_follow_roles() {
 
 #[test]
 fn release_mode_connectivity_over_many_seeds() {
-    // This test binary is also run with `cargo test --release` in CI; the
-    // oracle is the independent label flood fill above, not the
-    // generator's own connectivity check. generate_floor itself verifies
-    // connectivity in all build modes and regenerates on failure (#38).
+    // Run under `cargo test --release`, this exercises the generator
+    // compiled without debug assertions — the same code path release
+    // builds ship. The oracle is the independent label flood fill above,
+    // not the generator's own connectivity check. generate_floor itself
+    // verifies connectivity in all build modes and regenerates on
+    // failure (#38).
     for seed in 0..60 {
         for &(w, h) in &[(15, 13), (31, 25), (61, 45), (121, 91)] {
             for floor in 0..3 {

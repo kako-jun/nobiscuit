@@ -35,7 +35,7 @@ cargo clippy                        # lint
 | main.rs | Game loop (input → update → render → present) |
 | terminal.rs | Half-block ANSI renderer with delta flushing |
 | input.rs | Non-blocking crossterm key polling |
-| maze.rs | Band-layout house plan at Issue #4 scale with room roles and region-pair connections |
+| maze.rs | Band-layout house plan (scale per the 2026-12-28 owner ruling, larger than Issue #4) with room roles and region-pair connections |
 | player.rs | Grid-based Wizardry-style movement with animation |
 | minimap.rs | Semi-transparent 2D map overlay |
 | game.rs | Game state (hunger, biscuit pickup, escape) |

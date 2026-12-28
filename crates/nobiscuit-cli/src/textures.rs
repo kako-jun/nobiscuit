@@ -63,31 +63,37 @@ fn wall_texture(wall_x: f64, wall_y: f64, side: HitSide, brightness: f64, tile_h
     // made flat walls read as a row of pillars.
     let hue_shift = ((tile_hash % 10) as f64 - 5.0) * 0.3;
 
+    // Wooden members — the nageshi rail core, the baseboard and the
+    // every-third-tile pillar line — are drawn in the actual dark-wood
+    // colour (#6B4A2F), not as darkened cream, so they read as wood.
+    let grain_freq = 6.0 + (tile_hash % 3) as f64;
+    let grain = 0.97 + 0.03 * (wall_x * grain_freq * std::f64::consts::PI).sin();
+    let on_pillar_line = !(0.04..=0.96).contains(&wall_x) && tile_hash % 3 == 0;
+    if on_pillar_line || (wall_y - 0.35).abs() < 0.02 || wall_y > 0.92 {
+        let (wr, wg, wb) = match side {
+            HitSide::Vertical => (107.0, 74.0, 47.0),
+            HitSide::Horizontal => (94.0, 64.0, 40.0),
+        };
+        let r = (wr * brightness * grain).clamp(0.0, 255.0) as u8;
+        let g = (wg * brightness * grain).clamp(0.0, 255.0) as u8;
+        let b = (wb * brightness * grain).clamp(0.0, 255.0) as u8;
+        return Color::rgb(r, g, b);
+    }
     // A real pillar line only on every third tile; ordinary tile edges
     // are nearly invisible so walls read as continuous surfaces.
     let groove = if !(0.04..=0.96).contains(&wall_x) {
-        if tile_hash % 3 == 0 { 0.5 } else { 0.93 }
+        0.93
     } else if !(0.08..=0.92).contains(&wall_x) {
         0.97
     } else {
         1.0
     };
-    let nageshi = if (wall_y - 0.35).abs() < 0.02 {
-        0.55
-    } else if (wall_y - 0.35).abs() < 0.035 {
+    let nageshi = if (wall_y - 0.35).abs() < 0.035 {
         0.8
     } else {
         1.0
     };
-    let baseboard = if wall_y > 0.92 {
-        0.6
-    } else if wall_y > 0.88 {
-        0.8
-    } else {
-        1.0
-    };
-    let grain_freq = 6.0 + (tile_hash % 3) as f64;
-    let grain = 0.97 + 0.03 * (wall_x * grain_freq * std::f64::consts::PI).sin();
+    let baseboard = if wall_y > 0.88 { 0.8 } else { 1.0 };
     let plank = if (wall_y * 3.0).fract() < 0.02 && wall_y > 0.05 && wall_y < 0.85 {
         0.92
     } else {
@@ -409,14 +415,14 @@ fn floor_kind_color(kind: FloorKind, wx: f64, wy: f64, brightness: f64) -> Color
 }
 
 fn ceiling_tile_color(wx: f64, wy: f64, base: Color, brightness: f64) -> Color {
-    // Panels span 4 cells and the seams are only lightly darkened, like
-    // the dark wood trim line where ceiling meets wall — not a grid of
-    // separate tiles.
+    // Panels span 4 cells; the seams are thin dark-wood trim lines
+    // (#6B4A2F blended into the off-white), not a grid of separate tiles.
     let tx = (wx * 0.25).fract().abs();
     let ty = (wy * 0.25).fract().abs();
     let on_grid = !(0.03..=0.97).contains(&tx) || !(0.03..=0.97).contains(&ty);
     if on_grid {
-        base.darken(brightness * 0.78)
+        let mix = |c: u8, wood: f64| ((c as f64 * 0.55 + wood * 0.45) * brightness) as u8;
+        Color::rgb(mix(base.r, 107.0), mix(base.g, 74.0), mix(base.b, 47.0))
     } else {
         base.darken(brightness)
     }
@@ -557,6 +563,16 @@ mod tests {
         let tex = NobiscuitTextures::default();
         let c = tex.sample_wall(1, 0.5, 0.5, HitSide::Vertical, 1.0, 1);
         assert!(c.r > 200 && c.g > 190 && c.b > 170, "wall too dark: {c:?}");
+    }
+
+    #[test]
+    fn wall_members_are_dark_wood() {
+        // The nageshi rail (wall_y = 0.35) is drawn in #6B4A2F itself.
+        let c = wall_texture(0.5, 0.35, HitSide::Vertical, 1.0, 1);
+        assert!(
+            (100..=114).contains(&c.r) && (68..=80).contains(&c.g) && (42..=52).contains(&c.b),
+            "nageshi not dark wood: {c:?}"
+        );
     }
 
     #[test]
