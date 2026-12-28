@@ -60,6 +60,7 @@ cargo build --release
 | D / Right | Turn right |
 | M | Toggle minimap |
 | C | Toggle control mode (Classic / Modern) |
+| T | Toggle display mode (Color / Comic) |
 | Q / Esc | Quit |
 
 ## Requirements

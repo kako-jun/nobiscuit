@@ -32,6 +32,14 @@ All notable changes to nobiscuit are documented in this file. The format is base
   garden green.
 
 ### Added
+- Comic display mode (#46): `T` toggles between colour and a
+  black & white screentone rendering. The finished framebuffer is
+  post-processed — luminance is quantised into 6 brightness bands,
+  each drawn at a fixed ink density with a 4x4 Bayer halftone, so
+  the 3D view, minimap and HUD all become manga tones at once.
+  Walls, floors and doors stay distinguishable by tone band, and
+  colour-coded UI (hunger bar, minimap goal/stairs/markers) remains
+  readable by length, shape and brightness band.
 - Room blocks (#47): role sets are placed as spatial blocks —
   composed parts of the house — instead of being scattered room by
   room. The water set (toilet / bath / kitchen) goes to one

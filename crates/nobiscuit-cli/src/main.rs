@@ -1,3 +1,4 @@
+mod comic;
 mod game;
 mod heights;
 mod input;
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use termray::{Color, Framebuffer, TileMap, render_floor_ceiling, render_walls};
 
+use crate::comic::DisplayMode;
 use crate::game::{EndingPhase, FADE_DURATION, GamePhase, GameState, World};
 use crate::input::{GameInput, poll_input};
 use crate::player::{Player, PlayerMode};
@@ -93,6 +95,10 @@ fn main() {
     }
 
     let mut last_frame = Instant::now();
+    // Display mode (Issue #46): colour by default, `T` toggles the
+    // black & white screentone post-process. Kept in main (not in
+    // GameState) so it survives retries within a session.
+    let mut display_mode = DisplayMode::Color;
     // Reused across frames: the tiled sprite copies for torus-floor
     // rendering (Issue #44), so the per-frame render does not allocate
     // a fresh Vec of every copy.
@@ -140,6 +146,7 @@ fn main() {
                         | GameInput::TurnRight
                         | GameInput::ToggleMinimap
                         | GameInput::ToggleControlMode
+                        | GameInput::ToggleDisplayMode
                         | GameInput::Retry
                         | GameInput::Decline
                         | GameInput::AnyKey,
@@ -167,6 +174,17 @@ fn main() {
                             let label = match next {
                                 PlayerMode::Classic => "CLASSIC",
                                 PlayerMode::Modern => "MODERN",
+                            };
+                            state.message = Some((label.to_string(), 1.5));
+                        }
+                        Some(GameInput::ToggleDisplayMode) => {
+                            display_mode = match display_mode {
+                                DisplayMode::Color => DisplayMode::Comic,
+                                DisplayMode::Comic => DisplayMode::Color,
+                            };
+                            let label = match display_mode {
+                                DisplayMode::Color => "COLOR",
+                                DisplayMode::Comic => "COMIC",
                             };
                             state.message = Some((label.to_string(), 1.5));
                         }
@@ -471,6 +489,13 @@ fn main() {
                     }
                 }
             }
+        }
+
+        // Comic mode (Issue #46): tone the finished frame — 3D view,
+        // minimap and HUD alike — as the very last step before
+        // presenting, so every screen drawn above is covered.
+        if display_mode == DisplayMode::Comic {
+            comic::apply_comic(&mut fb);
         }
 
         // Present to terminal
