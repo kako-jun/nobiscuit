@@ -107,6 +107,7 @@ const TILE_WINDOW_PASS:  u8 = 12;
 | FOV | 60° (π/3) | Field of view |
 | Move speed | 4.0 | Grid moves per second (animation) |
 | Turn speed | 6.0 | 90° turns per second (animation) |
+| Control modes | Classic (default) / Modern, toggled with C | Modern: continuous movement at 3.5 tiles/sec, free-angle turning at 2.2 rad/sec, circle collision radius 0.25 with wall sliding; floor switching still goes through `World::resolve_move` per blocked axis (`World::free_move_axis`), so staircases, closed doors and walls behave exactly as in Classic (Issue #12) |
 | Hunger drain | 0.02/sec | ~50 seconds to starve |
 | Biscuit restore | 0.15 | Hunger restored per biscuit |
 | Biscuit density | ~30% | Fraction of empty tiles with biscuits |

@@ -3,6 +3,7 @@ use termray::{Sprite, TileMap};
 use crate::heights::NobiscuitHeightMap;
 use crate::maze::{RoomRole, ShaftOnFloor, StairEnd, WorldPlan};
 use crate::nobiscuit_map::NobiscuitMap;
+use crate::player::Player;
 use crate::tiles::{
     FloorKind, TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_EMPTY,
     TILE_GOAL,
@@ -243,6 +244,78 @@ impl World {
             }
         }
         None
+    }
+
+    /// One axis of modern-mode free movement (Issue #12): try the
+    /// continuous move against the current floor first. When a wall
+    /// blocks it, ask `resolve_move` whether the same step crosses a
+    /// staircase; if it does, switch floors and complete the move
+    /// there, keeping the new floor only when the destination is
+    /// standable on it. The destination is clamped so the player's
+    /// centre actually enters the target cell before the floor switch
+    /// takes effect — the same point at which a classic grid step
+    /// changes floors — rather than switching while the centre is
+    /// still up to a collision radius inside the landing tile.
+    /// Modern mode therefore climbs and descends real staircases under
+    /// exactly the classic rule — no teleport, no first-match landing,
+    /// no bypass around closed doors or walls.
+    pub fn free_move_axis(&mut self, player: &mut Player, dx: f64, dy: f64) -> bool {
+        debug_assert!(
+            dx == 0.0 || dy == 0.0,
+            "free_move_axis moves along one axis"
+        );
+        if player.free_move_axis(dx, dy, self.current_map()) {
+            return true;
+        }
+        let (gx, gy) = player.grid_pos();
+        // NB: f64::signum(0.0) is 1.0, so derive the cardinal direction
+        // from comparisons instead.
+        let (ddx, ddy) = (
+            if dx > 0.0 {
+                1
+            } else if dx < 0.0 {
+                -1
+            } else {
+                0
+            },
+            if dy > 0.0 {
+                1
+            } else if dy < 0.0 {
+                -1
+            } else {
+                0
+            },
+        );
+        if let Some((neighbor, tx, ty)) = self.resolve_move(gx, gy, ddx, ddy) {
+            if neighbor != self.current_floor {
+                // Clamp the destination so the player's centre ends up
+                // inside the target cell (tx, ty): the plain candidate
+                // can stop up to a collision radius short of the cell
+                // boundary, and the floor must not switch before the
+                // centre crosses it.
+                let (cur_x, cur_y) = (player.camera.x, player.camera.y);
+                let (mut want_x, mut want_y) = (cur_x + dx, cur_y + dy);
+                if ddx > 0 && (want_x.floor() as i32) < tx {
+                    want_x = tx as f64 + 0.001;
+                } else if ddx < 0 && (want_x.floor() as i32) > tx {
+                    want_x = (tx + 1) as f64 - 0.001;
+                }
+                if ddy > 0 && (want_y.floor() as i32) < ty {
+                    want_y = ty as f64 + 0.001;
+                } else if ddy < 0 && (want_y.floor() as i32) > ty {
+                    want_y = (ty + 1) as f64 - 0.001;
+                }
+                let previous = self.current_floor;
+                self.current_floor = neighbor;
+                if player.can_stand_at(want_x, want_y, self.current_map())
+                    && player.free_move_axis(want_x - cur_x, want_y - cur_y, self.current_map())
+                {
+                    return true;
+                }
+                self.current_floor = previous;
+            }
+        }
+        false
     }
 }
 

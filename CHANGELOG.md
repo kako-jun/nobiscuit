@@ -6,6 +6,20 @@ All notable changes to nobiscuit are documented in this file. The format is base
 
 ## [Unreleased]
 
+### Added
+- Player control modes (#12, PR #37 by @xingmangzxy, rebased onto the
+  #38/#30/#33 world): press `C` during play to toggle between **Classic**
+  (grid steps, 90-degree turns — the default) and **Modern** (continuous
+  movement along the camera angle, smooth free-angle turning, circle
+  collision with wall sliding). Switching back to Classic snaps the
+  player to the current tile centre and nearest cardinal direction.
+  Modern movement is resolved by the world (`World::free_move_axis`):
+  an axis move blocked by a wall is retried through `resolve_move`, so
+  modern mode climbs and descends the real staircases (#30) under
+  exactly the classic rule — no teleport and no bypass around closed
+  doors or walls — and the eye height follows the staircase slope the
+  same way. Mode is toggled in-game only; it is not persisted.
+
 ### Changed
 - Corridors now form a network instead of a single straight strip (#33):
   a floor can reserve a second corridor segment in a band beside the main

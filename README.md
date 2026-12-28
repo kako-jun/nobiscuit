@@ -51,6 +51,7 @@ cargo build --release
 | A / Left | Turn left |
 | D / Right | Turn right |
 | M | Toggle minimap |
+| C | Toggle control mode (Classic / Modern) |
 | Q / Esc | Quit |
 
 ## Requirements

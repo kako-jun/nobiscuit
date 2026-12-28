@@ -8,6 +8,8 @@ mod heights;
 mod maze;
 #[path = "../src/nobiscuit_map.rs"]
 mod nobiscuit_map;
+#[path = "../src/player.rs"]
+mod player;
 #[path = "../src/textures.rs"]
 mod textures;
 #[path = "../src/tiles.rs"]
@@ -801,6 +803,286 @@ fn stair_round_trip_via_resolve_move() {
         "round trip did not return to start"
     );
     assert_eq!(transitions, 2, "round trip must cross floors exactly twice");
+}
+
+/// Issue #12 oracle: a closed door planted on the upper floor's shaft
+/// exit cell blocks the modern-mode crossing exactly as it blocks a
+/// classic step — `resolve_move` only crosses when the target is
+/// walkable on the neighbour floor, so the World wrapper cannot route
+/// around the door. Removing the door restores the crossing (control).
+#[test]
+fn modern_mode_cannot_cross_through_a_door_planted_at_a_shaft_exit() {
+    let mut world = game::World::new(2, 25, 19, &mut StdRng::seed_from_u64(42));
+    let s = world.floors[0]
+        .shafts
+        .iter()
+        .find(|s| s.end == maze::StairEnd::Lower)
+        .unwrap()
+        .shaft;
+    let exit = (s.top_col() as i32 + s.dir, s.y as i32);
+    world.floors[1]
+        .map
+        .set(exit.0 as usize, exit.1 as usize, TILE_DOOR_FUSUMA);
+    let step = 3.5 / 30.0;
+    let mut player = player::Player::new(s.foot_col() as f64 + 0.5, s.y as f64 + 0.5);
+    player.set_mode(player::PlayerMode::Modern);
+    for _ in 0..300 {
+        world.free_move_axis(&mut player, s.dir as f64 * step, 0.0);
+    }
+    assert_eq!(
+        world.current_floor, 0,
+        "modern mode crossed through a closed door at the shaft exit"
+    );
+    assert!(
+        (player.camera.x - (s.top_col() as f64 + 0.5)) * s.dir as f64 <= 1.0,
+        "player should be stopped at the top landing: x={}",
+        player.camera.x
+    );
+    // Control: with the door removed, the same drive crosses.
+    world.floors[1]
+        .map
+        .set(exit.0 as usize, exit.1 as usize, TILE_EMPTY);
+    for _ in 0..300 {
+        if world.current_floor == 1 {
+            break;
+        }
+        world.free_move_axis(&mut player, s.dir as f64 * step, 0.0);
+    }
+    assert_eq!(
+        world.current_floor, 1,
+        "crossing should work once the exit is open"
+    );
+}
+
+/// Issue #12 oracle: the staircase crossing is vetted with
+/// `Player::can_stand_at` before the floor switch commits. Driving up
+/// the shaft hugging the south edge of the north row (centre 0.1 from
+/// the row boundary), the clamped destination just inside the exit
+/// tile is NOT standable on the upper floor — the exit's perpendicular
+/// neighbour tile there is a wall — so the crossing must be refused
+/// outright. Without the vet, the retry's creep fractions could edge
+/// the player through diagonally and keep the switched floor with the
+/// centre still inside the landing tile.
+#[test]
+fn modern_mode_crossing_is_vetted_when_the_exit_is_edge_blocked() {
+    let mut world = game::World::new(2, 25, 19, &mut StdRng::seed_from_u64(42));
+    let s = world.floors[0]
+        .shafts
+        .iter()
+        .find(|s| s.end == maze::StairEnd::Lower)
+        .unwrap()
+        .shaft;
+    let step = 3.5 / 30.0;
+    let mut player = player::Player::new(s.foot_col() as f64 + 0.5, s.y as f64 + 0.5);
+    player.set_mode(player::PlayerMode::Modern);
+    player.camera.y = s.y as f64 + 0.9;
+    for _ in 0..300 {
+        world.free_move_axis(&mut player, s.dir as f64 * step, 0.0);
+    }
+    assert!(
+        player.camera.x > s.top_col() as f64,
+        "player should have reached the top landing: x={}",
+        player.camera.x
+    );
+    assert_eq!(
+        world.current_floor, 0,
+        "crossing must be refused when the clamped destination is not standable"
+    );
+    assert!(
+        player.camera.x < s.top_col() as f64 + 1.0,
+        "player centre must stay inside the landing tile: x={}",
+        player.camera.x
+    );
+}
+
+/// Issue #12 oracle: the crossing clamp's Y branches. Generated
+/// staircases only run along X, so this builds a synthetic two-floor
+/// world whose shaft exit is reached by a vertical step (a geometry
+/// `resolve_move` approves even though the generator never emits it)
+/// and asserts the floor switch coincides with the player's centre
+/// entering the exit tile, in both vertical directions.
+#[test]
+fn modern_mode_vertical_crossing_switches_at_the_centre_boundary() {
+    fn vertical_exit_world(north: bool) -> (game::World, player::Player, f64) {
+        let shaft_y = if north { 2 } else { 3 };
+        let shaft = maze::Shaft {
+            x: 2,
+            y: shaft_y,
+            len: 1,
+            dir: 1,
+        };
+        let mut lower = nobiscuit_map::NobiscuitMap::new(7, 7);
+        let mut upper = nobiscuit_map::NobiscuitMap::new(7, 7);
+        for cy in shaft_y..=shaft_y + 1 {
+            for cx in 2..=4 {
+                lower.set(cx, cy, TILE_STAIRS_UP);
+                upper.set(cx, cy, TILE_STAIRS_DOWN);
+            }
+        }
+        let exit = if north { (3, 1) } else { (3, 5) };
+        upper.set(exit.0, exit.1, TILE_EMPTY);
+        let kinds = || std::rc::Rc::new(vec![tiles::FloorKind::Wood; 49]);
+        let world = game::World {
+            floors: vec![
+                game::Floor {
+                    map: lower,
+                    sprites: vec![],
+                    floor_kinds: kinds(),
+                    shafts: vec![maze::ShaftOnFloor {
+                        shaft,
+                        end: maze::StairEnd::Lower,
+                        boundary: 0,
+                    }],
+                },
+                game::Floor {
+                    map: upper,
+                    sprites: vec![],
+                    floor_kinds: kinds(),
+                    shafts: vec![maze::ShaftOnFloor {
+                        shaft,
+                        end: maze::StairEnd::Upper,
+                        boundary: 0,
+                    }],
+                },
+            ],
+            current_floor: 0,
+        };
+        let start_y = if north { 2.5 } else { 4.5 };
+        let mut player = player::Player::new(3.5, start_y);
+        player.set_mode(player::PlayerMode::Modern);
+        (world, player, if north { -1.0 } else { 1.0 })
+    }
+
+    for north in [true, false] {
+        let (mut world, mut player, d) = vertical_exit_world(north);
+        let step = 3.5 / 30.0;
+        for _ in 0..60 {
+            if world.current_floor == 1 {
+                break;
+            }
+            world.free_move_axis(&mut player, 0.0, d * step);
+        }
+        assert_eq!(
+            world.current_floor, 1,
+            "vertical crossing did not happen (north={north})"
+        );
+        let exit = if north { (3, 1) } else { (3, 5) };
+        assert_eq!(
+            player.grid_pos(),
+            exit,
+            "floor switched before the player's centre entered the exit tile (north={north})"
+        );
+        if north {
+            assert!(
+                player.camera.y < 2.0 && player.camera.y > 1.9,
+                "centre should sit just inside the exit tile: y={}",
+                player.camera.y
+            );
+        } else {
+            assert!(
+                player.camera.y > 5.0 && player.camera.y < 5.1,
+                "centre should sit just inside the exit tile: y={}",
+                player.camera.y
+            );
+        }
+    }
+}
+
+/// Issue #12 oracle: modern (free) movement climbs a real staircase and
+/// comes back down through `World::free_move_axis` — the same
+/// position-driven floor rule as classic grid steps, driven here in
+/// small continuous frames from the foot landing to the upper exit and
+/// back. Sideways pressure inside the shaft must not leak through the
+/// shaft's side wall onto the other floor.
+#[test]
+fn modern_mode_climbs_staircase_and_comes_back() {
+    let mut world = game::World::new(2, 25, 19, &mut StdRng::seed_from_u64(42));
+    let s = world.floors[0]
+        .shafts
+        .iter()
+        .find(|s| s.end == maze::StairEnd::Lower)
+        .unwrap()
+        .shaft;
+    let d = s.dir as f64;
+    // One frame of free movement at 30 fps.
+    let step = 3.5 / 30.0;
+    let mut player = player::Player::new(s.foot_col() as f64 + 0.5, s.y as f64 + 0.5);
+    player.set_mode(player::PlayerMode::Modern);
+    player.camera.angle = if s.dir >= 0 {
+        0.0
+    } else {
+        std::f64::consts::PI
+    };
+
+    // Sideways inside the shaft: the inter-band wall row blocks on both
+    // floors — no crossing, no penetration.
+    for _ in 0..10 {
+        world.free_move_axis(&mut player, 0.0, -step);
+    }
+    assert_eq!(
+        world.current_floor, 0,
+        "side wall inside shaft leaked floors"
+    );
+    assert!(
+        player.camera.y >= s.y as f64 + 0.25 - step,
+        "player penetrated the shaft side wall: y={}",
+        player.camera.y
+    );
+
+    // Climb: drive along the ascent until the floor switches, then a
+    // little further into the upper exit room.
+    for _ in 0..300 {
+        if world.current_floor == 1 {
+            break;
+        }
+        world.free_move_axis(&mut player, d * step, 0.0);
+    }
+    assert_eq!(
+        world.current_floor, 1,
+        "modern mode did not climb the staircase"
+    );
+    // The floor switch must coincide with the player's centre entering
+    // the exit tile, as a classic step does — not while the centre is
+    // still inside the top landing tile.
+    assert_eq!(
+        player.grid_pos(),
+        (s.top_col() as i32 + s.dir, s.y as i32),
+        "floor switched before the player's centre entered the exit tile"
+    );
+    for _ in 0..10 {
+        world.free_move_axis(&mut player, d * step, 0.0);
+    }
+    assert!(
+        (player.camera.x - (s.top_col() as f64 + 0.5)) * d > 0.5,
+        "player should be past the top landing after crossing: x={}",
+        player.camera.x
+    );
+
+    // Turn around and descend the same staircase.
+    player.camera.angle += std::f64::consts::PI;
+    for _ in 0..300 {
+        if world.current_floor == 0 {
+            break;
+        }
+        world.free_move_axis(&mut player, -d * step, 0.0);
+    }
+    assert_eq!(
+        world.current_floor, 0,
+        "modern mode did not descend the staircase"
+    );
+    assert_eq!(
+        player.grid_pos(),
+        (s.foot_col() as i32 - s.dir, s.y as i32),
+        "floor switched before the player's centre entered the entry tile"
+    );
+    for _ in 0..10 {
+        world.free_move_axis(&mut player, -d * step, 0.0);
+    }
+    assert!(
+        (player.camera.x - (s.foot_col() as f64 + 0.5)) * d < -0.5,
+        "player should be back past the foot landing after descending: x={}",
+        player.camera.x
+    );
 }
 
 #[test]

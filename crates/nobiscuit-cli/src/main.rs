@@ -18,7 +18,7 @@ use termray::{Color, Framebuffer, TileMap, render_floor_ceiling, render_walls};
 
 use crate::game::{EndingPhase, FADE_DURATION, GamePhase, GameState, World};
 use crate::input::{GameInput, poll_input};
-use crate::player::Player;
+use crate::player::{Player, PlayerMode};
 use crate::terminal::TerminalRenderer;
 use crate::textures::NobiscuitTextures;
 
@@ -41,6 +41,16 @@ fn try_step(world: &mut World, player: &mut Player, backward: bool) {
         world.current_floor = floor;
         player.start_move(nx, ny);
     }
+}
+
+/// One frame of modern-mode free movement (Issue #12). The world owns
+/// the move, so a staircase exit blocked as a wall on this floor is
+/// retried through `resolve_move` on the adjacent floor — the same
+/// rule a classic step uses (Issue #30).
+fn try_free_move(world: &mut World, player: &mut Player, backward: bool, dt: f64) {
+    let (dx, dy) = player.free_displacement(backward, dt);
+    world.free_move_axis(player, dx, 0.0);
+    world.free_move_axis(player, 0.0, dy);
 }
 
 fn main() {
@@ -125,6 +135,7 @@ fn main() {
                         | GameInput::TurnLeft
                         | GameInput::TurnRight
                         | GameInput::ToggleMinimap
+                        | GameInput::ToggleControlMode
                         | GameInput::Retry
                         | GameInput::Decline
                         | GameInput::AnyKey,
@@ -143,7 +154,39 @@ fn main() {
                         Some(GameInput::ToggleMinimap) => {
                             state.activate_minimap();
                         }
+                        Some(GameInput::ToggleControlMode) => {
+                            let next = match player.mode() {
+                                PlayerMode::Classic => PlayerMode::Modern,
+                                PlayerMode::Modern => PlayerMode::Classic,
+                            };
+                            player.set_mode(next);
+                            let label = match next {
+                                PlayerMode::Classic => "CLASSIC",
+                                PlayerMode::Modern => "MODERN",
+                            };
+                            state.message = Some((label.to_string(), 1.5));
+                        }
                         _ => {}
+                    }
+
+                    // Modern mode (Issue #12) moves continuously every
+                    // frame; the world still owns floor switching. It is
+                    // handled BEFORE `advance` so the eye height settled
+                    // below already reflects this frame's position (and
+                    // this frame's floor, after a staircase crossing) —
+                    // otherwise camera.z would lag one frame behind.
+                    if player.mode() == PlayerMode::Modern {
+                        match &input {
+                            Some(GameInput::TurnLeft) => player.free_turn(true, dt),
+                            Some(GameInput::TurnRight) => player.free_turn(false, dt),
+                            Some(GameInput::MoveForward) => {
+                                try_free_move(&mut world, &mut player, false, dt)
+                            }
+                            Some(GameInput::MoveBackward) => {
+                                try_free_move(&mut world, &mut player, true, dt)
+                            }
+                            _ => {}
+                        }
                     }
 
                     // Advance the player animation; the eye height follows
@@ -154,7 +197,7 @@ fn main() {
                     // Start a new step/turn when idle. Steps are resolved
                     // by the world, which may carry the player through a
                     // staircase onto the adjacent floor (Issue #30).
-                    if player.is_idle() {
+                    if player.mode() == PlayerMode::Classic && player.is_idle() {
                         match &input {
                             Some(GameInput::TurnLeft) => player.start_turn(true),
                             Some(GameInput::TurnRight) => player.start_turn(false),
