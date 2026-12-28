@@ -52,26 +52,45 @@ pub fn render_minimap(
                 continue;
             }
 
-            let color = match tile {
-                TILE_WALL => Color::rgb(40, 60, 40),
-                TILE_WINDOW => Color::rgb(80, 120, 180),
-                TILE_WINDOW_PASS => Color::rgb(80, 225, 200),
-                TILE_SHOJI => Color::rgb(240, 235, 220),
-                TILE_GOAL => Color::rgb(255, 215, 0),
-                TILE_STAIRS_UP => Color::rgb(200, 150, 50),
-                TILE_STAIRS_DOWN => Color::rgb(150, 100, 30),
-                TILE_DOOR_FUSUMA => Color::rgb(220, 210, 190),
-                TILE_DOOR_KITCHEN => Color::rgb(160, 120, 80),
-                TILE_DOOR_TOILET => Color::rgb(140, 110, 70),
-                TILE_DOOR_GENKAN => Color::rgb(100, 70, 40),
-                _ => Color::rgb(100, 140, 100),
+            let color = if comic {
+                match tile {
+                    TILE_WALL => Color::rgb(0, 0, 0),
+                    TILE_WINDOW | TILE_WINDOW_PASS | TILE_SHOJI => Color::rgb(170, 170, 170),
+                    TILE_GOAL => Color::rgb(255, 255, 255),
+                    TILE_STAIRS_UP | TILE_STAIRS_DOWN => Color::rgb(95, 95, 95),
+                    TILE_DOOR_FUSUMA | TILE_DOOR_KITCHEN | TILE_DOOR_TOILET | TILE_DOOR_GENKAN => {
+                        Color::rgb(130, 130, 130)
+                    }
+                    _ => Color::rgb(245, 245, 245),
+                }
+            } else {
+                match tile {
+                    TILE_WALL => Color::rgb(40, 60, 40),
+                    TILE_WINDOW => Color::rgb(80, 120, 180),
+                    TILE_WINDOW_PASS => Color::rgb(80, 225, 200),
+                    TILE_SHOJI => Color::rgb(240, 235, 220),
+                    TILE_GOAL => Color::rgb(255, 215, 0),
+                    TILE_STAIRS_UP => Color::rgb(200, 150, 50),
+                    TILE_STAIRS_DOWN => Color::rgb(150, 100, 30),
+                    TILE_DOOR_FUSUMA => Color::rgb(220, 210, 190),
+                    TILE_DOOR_KITCHEN => Color::rgb(160, 120, 80),
+                    TILE_DOOR_TOILET => Color::rgb(140, 110, 70),
+                    TILE_DOOR_GENKAN => Color::rgb(100, 70, 40),
+                    _ => Color::rgb(100, 140, 100),
+                }
             };
 
             for py in 0..MINIMAP_SCALE {
                 for px in 0..MINIMAP_SCALE {
                     let fx = offset_x + mx * MINIMAP_SCALE + px;
                     let fy = offset_y + my * MINIMAP_SCALE + py;
-                    fb.blend_pixel(fx, fy, color, MINIMAP_ALPHA);
+                    if comic {
+                        // Draw opaque tiles in comic mode so alpha blending does
+                        // not dissolve the minimap into background screentones.
+                        fb.set_pixel(fx, fy, color);
+                    } else {
+                        fb.blend_pixel(fx, fy, color, MINIMAP_ALPHA);
+                    }
                 }
             }
         }
@@ -105,9 +124,10 @@ pub fn render_minimap(
         }
     }
 
-    // Draw direction indicator (line from player, 5 pixels long)
+    // Draw direction indicator (line from player, 5 pixels long; black ink on
+    // white floors in comic mode so it stays sharp and readable)
     let dir_color = if comic {
-        Color::rgb(255, 255, 255)
+        Color::rgb(0, 0, 0)
     } else {
         Color::rgb(255, 255, 0)
     };
