@@ -469,7 +469,11 @@ fn anomaly_multi_shaft_boundary_round_trips() {
 }
 
 /// Issue #45 pinned encounters on the game's own generation path:
-/// seed 1 floor 0 grows a door zone, seed 46 floor 0 a window run.
+/// seed 1 floor 0 grows a door zone, seed 63 floor 0 a window run.
+/// (The window-run seed was 46 until Issue #47: block formation
+/// changed which pairs can join a run and shifted the rng stream;
+/// seed 63's run sits on the same wall line, 16. The door-zone pin
+/// is unchanged.)
 /// The annotated replication consumes the rng exactly as `World::new`
 /// does for floor 0, so its map must equal the real World floor cell
 /// for cell — the anomalies verified here are the ones in the game.
@@ -499,7 +503,7 @@ fn anomaly_pinned_encounters_match_world_floors() {
     let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(1));
     let mut rng = StdRng::seed_from_u64(1);
     let plan = maze::WorldPlan::new(31, 25, 3, &mut rng);
-    let (map, rooms, _, corridors, report) = maze::generate_planned_floor_annotated(
+    let (map, rooms, _, corridors, report, _) = maze::generate_planned_floor_annotated(
         31,
         25,
         &plan.bands,
@@ -548,11 +552,11 @@ fn anomaly_pinned_encounters_match_world_floors() {
         zone_doors >= 3,
         "door zone carries only {zone_doors} doors in the real World floor"
     );
-    // Window run, seed 46.
-    let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(46));
-    let mut rng = StdRng::seed_from_u64(46);
+    // Window run, seed 63.
+    let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(63));
+    let mut rng = StdRng::seed_from_u64(63);
     let plan = maze::WorldPlan::new(31, 25, 3, &mut rng);
-    let (map, rooms, _, corridors, report) = maze::generate_planned_floor_annotated(
+    let (map, rooms, _, corridors, report, _) = maze::generate_planned_floor_annotated(
         31,
         25,
         &plan.bands,
@@ -561,11 +565,11 @@ fn anomaly_pinned_encounters_match_world_floors() {
     );
     assert!(
         same_floor(&map, &world.floors[0].map),
-        "seed 46 replication diverged from World::new"
+        "seed 63 replication diverged from World::new"
     );
     let run = report
         .window_run
-        .expect("seed 46 floor 0 grows a window run");
+        .expect("seed 63 floor 0 grows a window run");
     assert!(
         run.horizontal && run.line == 16,
         "pinned window run moved: {run:?}"
@@ -1614,13 +1618,21 @@ fn biscuit_totals_taper_with_world_size() {
     // in WorldPlan, per-floor in connect_regions) shift the rng stream
     // once more, so spins=5 drops by 2 and the two largest tiers rise
     // by 28 / 10; the other tiers coincide with the #44 values.
+    // Re-measured again for Issue #47: block formation changes the
+    // selected-opening set in connect_regions (intra-block doors are
+    // force-selected, window runs are built from contiguous chains),
+    // shifting the stream again — against the #45 values, spins=5
+    // rises by 1, spins=8 by 1, spins=11 drops by 2 and spins=16
+    // rises by 4; the other tiers coincide. (The intermediate #47
+    // values moved once more when the block tie-break hash was
+    // widened to the full 64 bits in review.)
     let tiers: [(u32, usize, usize); 6] = [
         (1, 5, 5),
         (3, 85, 74),
-        (5, 200, 187),
-        (8, 600, 623),
-        (11, 1600, 1716),
-        (16, 3700, 4039),
+        (5, 200, 188),
+        (8, 600, 624),
+        (11, 1600, 1714),
+        (16, 3700, 4043),
     ];
     let mut densities: Vec<f64> = Vec::new();
     for (spins, guideline, exact) in tiers {
@@ -2026,4 +2038,89 @@ fn modern_free_movement_wraps_across_the_seam() {
         "expected the position to wrap back to the west edge, got x={}",
         p.camera.x
     );
+}
+
+/// Issue #47: on the game's own generation path (WorldPlan + planned
+/// floors, replicated exactly as in the Issue #45 pinned-encounter
+/// test), every water set forms one block whose members are joined
+/// room to room by doors read off the finished map.
+#[test]
+fn room_blocks_form_on_planned_floors() {
+    for seed in [1u64, 7, 42, 3, 15, 23, 30, 58] {
+        let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(seed));
+        let mut rng = StdRng::seed_from_u64(seed);
+        let plan = maze::WorldPlan::new(31, 25, 3, &mut rng);
+        // Floor 0 only: between floors World::new also consumes rng
+        // on sprite placement, which this replication does not model
+        // (the Issue #45 pinned-encounter test replicates floor 0 for
+        // the same reason). The top floor is the goal template, not a
+        // planned floor.
+        for floor in [0usize] {
+            let (map, rooms, _, corridors, _, blocks) = maze::generate_planned_floor_annotated(
+                31,
+                25,
+                &plan.bands,
+                &plan.shafts_for_floor(floor),
+                &mut rng,
+            );
+            assert!(
+                same_floor(&map, &world.floors[floor].map),
+                "seed {seed} floor {floor} replication diverged from World::new"
+            );
+            let mut owner = vec![usize::MAX; 31 * 25];
+            for (i, r) in rooms.iter().chain(corridors.iter()).enumerate() {
+                for y in r.y..r.y + r.h {
+                    for x in r.x..r.x + r.w {
+                        owner[y * 31 + x] = i;
+                    }
+                }
+            }
+            // Door graph between rooms, read off the finished map.
+            let mut door_links: HashSet<(usize, usize)> = HashSet::new();
+            for y in 1..24usize {
+                for x in 1..30usize {
+                    if !door(map.get(x as i32, y as i32).unwrap()) {
+                        continue;
+                    }
+                    for (a, b) in [
+                        (owner[(y - 1) * 31 + x], owner[(y + 1) * 31 + x]),
+                        (owner[y * 31 + x - 1], owner[y * 31 + x + 1]),
+                    ] {
+                        if a != usize::MAX
+                            && b != usize::MAX
+                            && a != b
+                            && a < rooms.len()
+                            && b < rooms.len()
+                        {
+                            door_links.insert((a.min(b), a.max(b)));
+                        }
+                    }
+                }
+            }
+            let water = blocks.all_of_kind(maze::BlockKind::Water);
+            assert!(
+                !water.is_empty(),
+                "seed {seed} floor {floor}: no water block formed"
+            );
+            for bl in &water {
+                assert_eq!(bl.members.len(), 3, "seed {seed} floor {floor}");
+                let mut seen = vec![bl.members[0]];
+                let mut stack = vec![bl.members[0]];
+                while let Some(n) = stack.pop() {
+                    for &m in &bl.members {
+                        if !seen.contains(&m) && door_links.contains(&(n.min(m), n.max(m))) {
+                            seen.push(m);
+                            stack.push(m);
+                        }
+                    }
+                }
+                assert_eq!(
+                    seen.len(),
+                    bl.members.len(),
+                    "seed {seed} floor {floor}: water block {:?} not door-connected",
+                    bl.members
+                );
+            }
+        }
+    }
 }
