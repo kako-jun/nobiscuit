@@ -15,6 +15,8 @@ Inspired by Doraemon's "Home Maze" episode — wander through an endless house, 
   room roles — genkan, living room, kitchen, bath, toilet, bedrooms — that
   decide door types and floor materials (tatami, boards, wet-area tile, stone)
 - A width-2 corridor that spans only part of the floor, with doors on both sides;
+  a second corridor segment in a neighbouring band joins it directly through an
+  open passage (no door), so corridors bend and branch into a network;
   direct room-to-room doors and living/bedroom window loops create branching routes
 - Walk-through windows with visible frames and a view into the next room, alongside
   solid decorative shoji placed as continuous runs along a wall
