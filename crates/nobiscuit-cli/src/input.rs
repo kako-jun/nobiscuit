@@ -60,7 +60,9 @@ pub fn poll_input(timeout: Duration) -> Option<GameInput> {
                     code: KeyCode::Char('c'),
                     modifiers,
                     ..
-                } if !modifiers.contains(KeyModifiers::CONTROL) => {
+                } if !modifiers.contains(KeyModifiers::CONTROL)
+                    && !modifiers.contains(KeyModifiers::ALT) =>
+                {
                     Some(GameInput::ToggleControlMode)
                 }
                 KeyEvent {

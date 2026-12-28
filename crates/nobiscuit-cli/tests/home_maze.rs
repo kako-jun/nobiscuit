@@ -805,6 +805,55 @@ fn stair_round_trip_via_resolve_move() {
     assert_eq!(transitions, 2, "round trip must cross floors exactly twice");
 }
 
+/// Issue #12 oracle: a closed door planted on the upper floor's shaft
+/// exit cell blocks the modern-mode crossing exactly as it blocks a
+/// classic step — `resolve_move` only crosses when the target is
+/// walkable on the neighbour floor, so the World wrapper cannot route
+/// around the door. Removing the door restores the crossing (control).
+#[test]
+fn modern_mode_cannot_cross_through_a_door_planted_at_a_shaft_exit() {
+    let mut world = game::World::new(2, 25, 19, &mut StdRng::seed_from_u64(42));
+    let s = world.floors[0]
+        .shafts
+        .iter()
+        .find(|s| s.end == maze::StairEnd::Lower)
+        .unwrap()
+        .shaft;
+    let exit = (s.top_col() as i32 + s.dir, s.y as i32);
+    world.floors[1]
+        .map
+        .set(exit.0 as usize, exit.1 as usize, TILE_DOOR_FUSUMA);
+    let step = 3.5 / 30.0;
+    let mut player = player::Player::new(s.foot_col() as f64 + 0.5, s.y as f64 + 0.5);
+    player.set_mode(player::PlayerMode::Modern);
+    for _ in 0..300 {
+        world.free_move_axis(&mut player, s.dir as f64 * step, 0.0);
+    }
+    assert_eq!(
+        world.current_floor, 0,
+        "modern mode crossed through a closed door at the shaft exit"
+    );
+    assert!(
+        (player.camera.x - (s.top_col() as f64 + 0.5)) * s.dir as f64 <= 1.0,
+        "player should be stopped at the top landing: x={}",
+        player.camera.x
+    );
+    // Control: with the door removed, the same drive crosses.
+    world.floors[1]
+        .map
+        .set(exit.0 as usize, exit.1 as usize, TILE_EMPTY);
+    for _ in 0..300 {
+        if world.current_floor == 1 {
+            break;
+        }
+        world.free_move_axis(&mut player, s.dir as f64 * step, 0.0);
+    }
+    assert_eq!(
+        world.current_floor, 1,
+        "crossing should work once the exit is open"
+    );
+}
+
 /// Issue #12 oracle: modern (free) movement climbs a real staircase and
 /// comes back down through `World::free_move_axis` — the same
 /// position-driven floor rule as classic grid steps, driven here in
@@ -858,6 +907,14 @@ fn modern_mode_climbs_staircase_and_comes_back() {
         world.current_floor, 1,
         "modern mode did not climb the staircase"
     );
+    // The floor switch must coincide with the player's centre entering
+    // the exit tile, as a classic step does — not while the centre is
+    // still inside the top landing tile.
+    assert_eq!(
+        player.grid_pos(),
+        (s.top_col() as i32 + s.dir, s.y as i32),
+        "floor switched before the player's centre entered the exit tile"
+    );
     for _ in 0..10 {
         world.free_move_axis(&mut player, d * step, 0.0);
     }
@@ -878,6 +935,11 @@ fn modern_mode_climbs_staircase_and_comes_back() {
     assert_eq!(
         world.current_floor, 0,
         "modern mode did not descend the staircase"
+    );
+    assert_eq!(
+        player.grid_pos(),
+        (s.foot_col() as i32 - s.dir, s.y as i32),
+        "floor switched before the player's centre entered the entry tile"
     );
     for _ in 0..10 {
         world.free_move_axis(&mut player, -d * step, 0.0);

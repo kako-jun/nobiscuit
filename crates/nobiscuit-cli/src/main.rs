@@ -169,16 +169,12 @@ fn main() {
                         _ => {}
                     }
 
-                    // Advance the player animation; the eye height follows
-                    // the floor (flat rooms, staircase slopes) underneath.
-                    let heights = world.current_height_map();
-                    player.advance(dt, &heights);
-
-                    // Start a new step/turn when idle. Steps are resolved
-                    // by the world, which may carry the player through a
-                    // staircase onto the adjacent floor (Issue #30).
-                    // Modern mode (Issue #12) instead moves continuously
-                    // every frame; the world still owns floor switching.
+                    // Modern mode (Issue #12) moves continuously every
+                    // frame; the world still owns floor switching. It is
+                    // handled BEFORE `advance` so the eye height settled
+                    // below already reflects this frame's position (and
+                    // this frame's floor, after a staircase crossing) —
+                    // otherwise camera.z would lag one frame behind.
                     if player.mode() == PlayerMode::Modern {
                         match &input {
                             Some(GameInput::TurnLeft) => player.free_turn(true, dt),
@@ -191,7 +187,17 @@ fn main() {
                             }
                             _ => {}
                         }
-                    } else if player.is_idle() {
+                    }
+
+                    // Advance the player animation; the eye height follows
+                    // the floor (flat rooms, staircase slopes) underneath.
+                    let heights = world.current_height_map();
+                    player.advance(dt, &heights);
+
+                    // Start a new step/turn when idle. Steps are resolved
+                    // by the world, which may carry the player through a
+                    // staircase onto the adjacent floor (Issue #30).
+                    if player.mode() == PlayerMode::Classic && player.is_idle() {
                         match &input {
                             Some(GameInput::TurnLeft) => player.start_turn(true),
                             Some(GameInput::TurnRight) => player.start_turn(false),

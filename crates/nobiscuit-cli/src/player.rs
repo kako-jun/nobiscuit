@@ -155,6 +155,14 @@ impl Player {
         }
         self.mode = mode;
         self.motion = Motion::Idle;
+        if mode == PlayerMode::Modern {
+            // Entering Modern mid-animation: the grid must name the tile
+            // the camera is actually in, not a step target it has not
+            // reached yet — `World::free_move_axis` feeds `grid_pos` to
+            // `resolve_move`, whose shaft test trusts the source cell.
+            self.grid_x = self.camera.x.floor() as i32;
+            self.grid_y = self.camera.y.floor() as i32;
+        }
         if mode == PlayerMode::Classic {
             // Snap continuous camera coordinates back to tile center and
             // cardinal angle.
@@ -280,18 +288,52 @@ impl Player {
         )
     }
 
+    /// Whether the player's collision circle fits at `(x, y)` on `map`
+    /// (modern mode). Used by `World::free_move_axis` to vet a staircase
+    /// crossing destination before committing to the floor switch.
+    pub fn can_stand_at(&self, x: f64, y: f64, map: &dyn TileMap) -> bool {
+        !collides_with_wall(x, y, COLLISION_RADIUS, map)
+    }
+
     /// Attempt a free move along a single axis against `map` (modern
-    /// mode): the move is all-or-nothing per axis, so combining the two
-    /// axes slides along walls. Returns true when the position changed.
+    /// mode): each axis is attempted independently, so combining the two
+    /// axes slides along walls. When the full step is blocked, bisected
+    /// fractions are tried, so the player creeps up to the wall instead
+    /// of stopping a whole frame-step short; if even the smallest
+    /// fraction is blocked the position is unchanged and false is
+    /// returned. Returns true when the position changed.
     /// Floor switching is NOT decided here — when a wall blocks the move,
     /// `World::free_move_axis` retries through `resolve_move`, so a
     /// staircase exit is honoured exactly like a classic grid step
     /// (Issue #30).
+    ///
+    /// Steps must stay below one tile: only the destination circle is
+    /// collision-checked, so a step of a tile or more could tunnel
+    /// through a 1-tile wall. Callers cap `dt` accordingly (the game
+    /// loop caps it at 0.1 s, i.e. a 0.35-tile step at full speed).
     pub fn free_move_axis(&mut self, dx: f64, dy: f64, map: &dyn TileMap) -> bool {
         debug_assert!(
             dx == 0.0 || dy == 0.0,
             "free_move_axis moves along one axis"
         );
+        debug_assert!(
+            dx.abs() < 1.0 && dy.abs() < 1.0,
+            "free moves are sub-tile steps; a larger step could tunnel through a wall"
+        );
+        let mut scale = 1.0;
+        loop {
+            if self.try_free_axis(dx * scale, dy * scale, map) {
+                return true;
+            }
+            if scale <= 0.0625 {
+                return false;
+            }
+            scale /= 2.0;
+        }
+    }
+
+    /// One all-or-nothing single-axis move attempt against `map`.
+    fn try_free_axis(&mut self, dx: f64, dy: f64, map: &dyn TileMap) -> bool {
         if dx != 0.0 {
             let next_x = self.camera.x + dx;
             if collides_with_wall(next_x, self.camera.y, COLLISION_RADIUS, map) {
@@ -449,6 +491,27 @@ mod tests {
             "player clipped into closed door: x={}",
             player.camera.x
         );
+    }
+
+    #[test]
+    fn switching_to_modern_mid_step_keeps_grid_on_the_camera_tile() {
+        // Regression: `start_move` publishes the target cell as the grid
+        // position immediately, while the camera is still sliding. If
+        // the player toggles to Modern mid-slide, the grid must fall
+        // back to the tile the camera is actually in — otherwise
+        // `World::free_move_axis` would feed the unreached target cell
+        // to `resolve_move` as the crossing source.
+        let heights = NobiscuitHeightMap::new(Vec::new());
+        let mut player = Player::new(1.5, 1.5);
+        player.start_move(2, 1);
+        player.advance(0.05, &heights);
+        assert!(
+            player.camera.x < 2.0,
+            "camera should still be in tile 1 mid-slide, got {}",
+            player.camera.x
+        );
+        player.set_mode(PlayerMode::Modern);
+        assert_eq!(player.grid_pos(), (1, 1));
     }
 
     #[test]
