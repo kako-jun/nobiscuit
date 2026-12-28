@@ -673,6 +673,13 @@ fn repair_junction_pillars(map: &mut NobiscuitMap, groups: &mut [Vec<(usize, usi
             .filter(|&(x, y)| is_pillar_at(map, x, y))
             .collect();
         for (px, py) in pillars {
+            // The snapshot can go stale within a pass: closing a cell
+            // for one pillar may give a later snapshot pillar a solid
+            // neighbour, so it is no longer a pillar. Re-check before
+            // acting, or a junction cell would be closed for nothing.
+            if !is_pillar_at(map, px, py) {
+                continue;
+            }
             for group in groups.iter_mut() {
                 if group.len() < 2 {
                     continue;
