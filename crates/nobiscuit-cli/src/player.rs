@@ -474,6 +474,27 @@ mod tests {
     }
 
     #[test]
+    fn modern_mode_creeps_up_to_a_wall_when_the_full_step_is_blocked() {
+        // Pins the bisected-fraction creep: the full 0.35 step into the
+        // wall at x = 4 collides, but the 1/2 fraction (0.175) fits, so
+        // the player still advances instead of stopping a frame-step
+        // short. All-or-nothing movement would leave x at 3.5.
+        let map = open_room(5, 6);
+        let mut player = Player::new(3.5, 2.5);
+        player.set_mode(PlayerMode::Modern);
+
+        let (dx, dy) = player.free_displacement(false, 0.1);
+        player.free_move_axis(dx, 0.0, &map);
+        player.free_move_axis(0.0, dy, &map);
+
+        assert!(
+            player.camera.x > 3.5 && player.camera.x <= 4.0 - COLLISION_RADIUS,
+            "player should creep toward the wall but not into it: x={}",
+            player.camera.x
+        );
+    }
+
+    #[test]
     fn modern_mode_is_blocked_by_a_closed_door() {
         // A closed door tile is solid until the game state opens it, in
         // both control modes.
