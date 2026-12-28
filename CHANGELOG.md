@@ -39,8 +39,8 @@ All notable changes to nobiscuit are documented in this file. The format is base
   dead-end rescue's degree table, and a never-reached
   demote-a-window rescue in the door guarantee was removed in
   favour of a sweep test that pins the interior-door outcome
-  (mutation-verified: 15x13 seeds 171/380/500 fail without the
-  interior-pair preference). Seed-42 biscuit totals shift again with the new
+  (mutation-verified: 15x13 seeds 171/380/500/584/1209/1250/1471
+  fail without the interior-pair preference). Seed-42 biscuit totals shift again with the new
   rng draws (189 -> 187, 1,688 -> 1,716, 4,029 -> 4,039); the
   density taper is unchanged.
 

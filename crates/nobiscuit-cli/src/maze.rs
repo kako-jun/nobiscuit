@@ -673,6 +673,7 @@ fn connect_regions(
             let internal: Vec<usize> = (0..edges.len())
                 .filter(|&i| {
                     !selected[i]
+                        && edges[i].a != edges[i].b
                         && !is_cc(&edges[i])
                         && zone.contains(&edges[i].a)
                         && zone.contains(&edges[i].b)
