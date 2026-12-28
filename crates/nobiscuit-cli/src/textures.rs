@@ -114,8 +114,22 @@ fn wall_texture(wall_x: f64, wall_y: f64, side: HitSide, brightness: f64, tile_h
     } else {
         1.0
     };
+    // Sunakabe (sand-finished plaster) grain, Issue #10: the anime
+    // washitsu walls are matte sand plaster, not flat paint. A fine
+    // deterministic speckle at ~40 grains per tile reads as that sandy
+    // tooth at this renderer's resolution without turning into noise.
+    let sgx = (wall_x * 40.0) as u32;
+    let sgy = (wall_y * 40.0) as u32;
+    let speckle_hash = sgx
+        .wrapping_mul(374761393)
+        .wrapping_add(sgy.wrapping_mul(668265263))
+        .wrapping_add(tile_hash.wrapping_mul(974634211));
+    let speckle = 0.9875 + 0.025 * ((speckle_hash % 100) as f64 / 100.0);
+    // Coarser patchiness so large wall areas are not perfectly uniform.
+    let patch =
+        0.995 + 0.01 * (((tile_hash / 7) % 5) as f64 - 2.0) * (wall_x * std::f64::consts::PI).sin();
 
-    let detail = groove * nageshi * baseboard * grain * plank;
+    let detail = groove * nageshi * baseboard * grain * plank * speckle * patch;
     let r = ((base_r + hue_shift) * brightness * detail).clamp(0.0, 255.0) as u8;
     let g = ((base_g + hue_shift * 0.5) * brightness * detail).clamp(0.0, 255.0) as u8;
     let b = ((base_b - hue_shift * 0.3) * brightness * detail).clamp(0.0, 255.0) as u8;
@@ -165,9 +179,16 @@ fn window_texture(
             (1.0 - frame_thickness - wy) / (0.5 - frame_thickness - mullion_half)
         };
         let center_glow = 1.0 + (cx.clamp(0.0, 1.0) * cy.clamp(0.0, 1.0)) * 0.15;
-        let r = ((base_r + hue_shift) * brightness * center_glow).clamp(0.0, 255.0) as u8;
-        let g = ((base_g + hue_shift * 0.3) * brightness * center_glow).clamp(0.0, 255.0) as u8;
-        let b = ((base_b - hue_shift * 0.2) * brightness * center_glow).clamp(0.0, 255.0) as u8;
+        // Vertical gradient (Issue #10): pale sky at the top of the
+        // pane, a hint of garden green at the bottom — the view out of
+        // the Nobi house windows is rooftops and the empty lot.
+        let grad = wy.clamp(0.0, 1.0);
+        let gr = base_r + hue_shift - 26.0 * grad;
+        let gg = base_g + hue_shift * 0.3 + 6.0 * grad;
+        let gb = base_b - hue_shift * 0.2 - 52.0 * grad;
+        let r = (gr * brightness * center_glow).clamp(0.0, 255.0) as u8;
+        let g = (gg * brightness * center_glow).clamp(0.0, 255.0) as u8;
+        let b = (gb * brightness * center_glow).clamp(0.0, 255.0) as u8;
         Color::rgb(r, g, b)
     }
 }
@@ -187,6 +208,20 @@ fn shoji_texture(
         HitSide::Horizontal => 0.88,
     };
     let sy = (wall_y - 0.20) / 0.50;
+    // Koshi-ita (Issue #10): real shoji — and the ones in the anime
+    // interiors — end in a solid wooden board at the bottom instead of
+    // paper all the way down.
+    if sy > 0.82 {
+        let (br, bg, bb) = match side {
+            HitSide::Vertical => (168.0, 128.0, 84.0),
+            HitSide::Horizontal => (148.0, 112.0, 72.0),
+        };
+        let seam = if (sy - 0.82).abs() < 0.02 { 0.7 } else { 1.0 };
+        let r = (br * brightness * seam).clamp(0.0, 255.0) as u8;
+        let g = (bg * brightness * seam).clamp(0.0, 255.0) as u8;
+        let b = (bb * brightness * seam).clamp(0.0, 255.0) as u8;
+        return Color::rgb(r, g, b);
+    }
     let san_half = 0.015;
     let on_vertical_san = (wall_x - 0.25).abs() < san_half
         || (wall_x - 0.50).abs() < san_half
@@ -220,30 +255,59 @@ fn fusuma_texture(
     wall_y: f64,
     side: HitSide,
     brightness: f64,
-    _tile_hash: u32,
+    tile_hash: u32,
 ) -> Color {
     let side_factor = match side {
         HitSide::Vertical => 1.0,
         HitSide::Horizontal => 0.85,
     };
-    if !(0.06..=0.94).contains(&wall_x) {
+    // Dark-wood frame on all four edges (Issue #10): a real fusuma —
+    // including the Nobita's-room closet pair — is paper stretched over
+    // a wooden frame, with rails top and bottom, not bare side stiles.
+    if !(0.06..=0.94).contains(&wall_x) || !(0.05..=0.95).contains(&wall_y) {
         let (br, bg, bb) = (100.0, 70.0, 40.0);
         let r = (br * brightness * side_factor).clamp(0.0, 255.0) as u8;
         let g = (bg * brightness * side_factor).clamp(0.0, 255.0) as u8;
         let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
         return Color::rgb(r, g, b);
     }
-    if (0.47..=0.53).contains(&wall_x) && (0.45..=0.55).contains(&wall_y) {
-        let (br, bg, bb) = (180.0, 150.0, 50.0);
+    // Hikite pull (Issue #10): a small dark-bronze recessed pull near
+    // the meeting stile at mid height — not a gold plaque floating in
+    // the centre of the paper. The side alternates with the tile hash
+    // so a side-by-side pair tends to show its pulls meeting in the
+    // middle, like the two-panel closet in Nobita's room.
+    let (pull_lo, pull_hi, inner_lo, inner_hi) = if tile_hash % 2 == 0 {
+        (0.855, 0.945, 0.875, 0.925)
+    } else {
+        (0.055, 0.145, 0.075, 0.125)
+    };
+    let in_pull_x = (pull_lo..=pull_hi).contains(&wall_x);
+    let in_pull_y = (0.455..=0.555).contains(&wall_y);
+    if in_pull_x && in_pull_y {
+        let inner = (inner_lo..=inner_hi).contains(&wall_x) && (0.475..=0.535).contains(&wall_y);
+        let (br, bg, bb) = if inner {
+            (122.0, 98.0, 58.0)
+        } else {
+            (58.0, 46.0, 30.0)
+        };
         let r = (br * brightness * side_factor).clamp(0.0, 255.0) as u8;
         let g = (bg * brightness * side_factor).clamp(0.0, 255.0) as u8;
         let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
         return Color::rgb(r, g, b);
     }
-    let (br, bg, bb) = (230.0, 220.0, 200.0);
-    let r = (br * brightness * side_factor).clamp(0.0, 255.0) as u8;
-    let g = (bg * brightness * side_factor).clamp(0.0, 255.0) as u8;
-    let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
+    // Paper: warm off-white with a whisper of fibre noise.
+    let fibre = 0.995
+        + 0.01
+            * ((((wall_x * 32.0) as u32)
+                .wrapping_mul(374761393)
+                .wrapping_add(((wall_y * 32.0) as u32).wrapping_mul(668265263))
+                .wrapping_add(tile_hash % 97))
+                % 100) as f64
+            / 100.0;
+    let (br, bg, bb) = (233.0, 224.0, 203.0);
+    let r = (br * brightness * side_factor * fibre).clamp(0.0, 255.0) as u8;
+    let g = (bg * brightness * side_factor * fibre).clamp(0.0, 255.0) as u8;
+    let b = (bb * brightness * side_factor * fibre).clamp(0.0, 255.0) as u8;
     Color::rgb(r, g, b)
 }
 
@@ -265,19 +329,40 @@ fn kitchen_door_texture(
         let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
         return Color::rgb(r, g, b);
     }
-    if (0.78..=0.85).contains(&wall_x) && (0.43..=0.50).contains(&wall_y) {
-        let (br, bg, bb) = (180.0, 180.0, 170.0);
+    // Round knob near the opening edge (Issue #10).
+    let kdx = wall_x - 0.865;
+    let kdy = (wall_y - 0.50) * 0.6;
+    let kdist = kdx * kdx + kdy * kdy;
+    if kdist < 0.0016 {
+        let (br, bg, bb) = (196.0, 196.0, 188.0);
         let r = (br * brightness * side_factor).clamp(0.0, 255.0) as u8;
         let g = (bg * brightness * side_factor).clamp(0.0, 255.0) as u8;
         let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
         return Color::rgb(r, g, b);
     }
-    let (base_r, base_g, base_b) = (160.0, 120.0, 80.0);
+    if kdist < 0.0032 {
+        let (br, bg, bb) = (90.0, 88.0, 82.0);
+        let r = (br * brightness * side_factor).clamp(0.0, 255.0) as u8;
+        let g = (bg * brightness * side_factor).clamp(0.0, 255.0) as u8;
+        let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
+        return Color::rgb(r, g, b);
+    }
+    // Two recessed panels (Issue #10): a plain flat slab reads as a
+    // brown rectangle; the moulded panels are what make it a door.
+    let mut panel = 1.0;
+    for (py0, py1) in [(0.13, 0.44), (0.57, 0.87)] {
+        if (0.18..=0.82).contains(&wall_x) && (py0..=py1).contains(&wall_y) {
+            let near_edge =
+                wall_x < 0.215 || wall_x > 0.785 || wall_y < py0 + 0.035 || wall_y > py1 - 0.035;
+            panel = if near_edge { 0.74 } else { 1.05 };
+        }
+    }
+    let (base_r, base_g, base_b) = (165.0, 124.0, 82.0);
     let grain_freq = 6.0 + (tile_hash % 3) as f64;
-    let grain = 0.97 + 0.03 * (wall_x * grain_freq * std::f64::consts::PI).sin();
-    let r = (base_r * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
-    let g = (base_g * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
-    let b = (base_b * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
+    let grain = 0.96 + 0.04 * (wall_x * grain_freq * std::f64::consts::PI).sin();
+    let r = (base_r * brightness * side_factor * grain * panel).clamp(0.0, 255.0) as u8;
+    let g = (base_g * brightness * side_factor * grain * panel).clamp(0.0, 255.0) as u8;
+    let b = (base_b * brightness * side_factor * grain * panel).clamp(0.0, 255.0) as u8;
     Color::rgb(r, g, b)
 }
 
@@ -299,19 +384,47 @@ fn toilet_door_texture(
         let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
         return Color::rgb(r, g, b);
     }
-    if (0.35..=0.65).contains(&wall_x) && (0.15..=0.30).contains(&wall_y) {
-        let (br, bg, bb) = (200.0, 210.0, 220.0);
+    // Small frosted window near the top (Issue #10): wooden frame and
+    // a centre mullion around pale frosted glass, the classic toilet /
+    // washroom door light.
+    if (0.33..=0.67).contains(&wall_x) && (0.14..=0.31).contains(&wall_y) {
+        let on_frame = wall_x < 0.365
+            || wall_x > 0.635
+            || wall_y < 0.165
+            || wall_y > 0.285
+            || (wall_x - 0.5).abs() < 0.012;
+        let (br, bg, bb) = if on_frame {
+            (96.0, 72.0, 44.0)
+        } else {
+            (206.0, 216.0, 224.0)
+        };
         let r = (br * brightness * side_factor).clamp(0.0, 255.0) as u8;
         let g = (bg * brightness * side_factor).clamp(0.0, 255.0) as u8;
         let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
         return Color::rgb(r, g, b);
     }
-    let (base_r, base_g, base_b) = (140.0, 110.0, 70.0);
+    // Small dark knob.
+    let kdx = wall_x - 0.865;
+    let kdy = (wall_y - 0.52) * 0.6;
+    if kdx * kdx + kdy * kdy < 0.0016 {
+        let (br, bg, bb) = (70.0, 62.0, 54.0);
+        let r = (br * brightness * side_factor).clamp(0.0, 255.0) as u8;
+        let g = (bg * brightness * side_factor).clamp(0.0, 255.0) as u8;
+        let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
+        return Color::rgb(r, g, b);
+    }
+    // One recessed panel below the window.
+    let mut panel = 1.0;
+    if (0.18..=0.82).contains(&wall_x) && (0.45..=0.87).contains(&wall_y) {
+        let near_edge = wall_x < 0.215 || wall_x > 0.785 || wall_y < 0.485 || wall_y > 0.835;
+        panel = if near_edge { 0.76 } else { 1.05 };
+    }
+    let (base_r, base_g, base_b) = (145.0, 112.0, 72.0);
     let grain_freq = 6.0 + (tile_hash % 3) as f64;
     let grain = 0.97 + 0.03 * (wall_x * grain_freq * std::f64::consts::PI).sin();
-    let r = (base_r * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
-    let g = (base_g * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
-    let b = (base_b * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
+    let r = (base_r * brightness * side_factor * grain * panel).clamp(0.0, 255.0) as u8;
+    let g = (base_g * brightness * side_factor * grain * panel).clamp(0.0, 255.0) as u8;
+    let b = (base_b * brightness * side_factor * grain * panel).clamp(0.0, 255.0) as u8;
     Color::rgb(r, g, b)
 }
 
@@ -333,15 +446,30 @@ fn genkan_door_texture(
         let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
         return Color::rgb(r, g, b);
     }
-    let groove = if (wall_x - 0.33).abs() < 0.015 || (wall_x - 0.66).abs() < 0.015 {
-        0.6
+    // Vertical iron pull handle (Issue #10): the heavy entrance door
+    // reads by its handle long before its grain does.
+    if (0.795..=0.845).contains(&wall_x) && (0.34..=0.66).contains(&wall_y) {
+        let (br, bg, bb) = (52.0, 48.0, 44.0);
+        let r = (br * brightness * side_factor).clamp(0.0, 255.0) as u8;
+        let g = (bg * brightness * side_factor).clamp(0.0, 255.0) as u8;
+        let b = (bb * brightness * side_factor).clamp(0.0, 255.0) as u8;
+        return Color::rgb(r, g, b);
+    }
+    // Four vertical planks with real grooves between them.
+    let groove = if (wall_x - 0.25).abs() < 0.014
+        || (wall_x - 0.50).abs() < 0.014
+        || (wall_x - 0.75).abs() < 0.014
+    {
+        0.55
     } else {
         1.0
     };
     let (base_r, base_g, base_b) = (100.0, 70.0, 40.0);
-    let r = (base_r * brightness * side_factor * groove).clamp(0.0, 255.0) as u8;
-    let g = (base_g * brightness * side_factor * groove).clamp(0.0, 255.0) as u8;
-    let b = (base_b * brightness * side_factor * groove).clamp(0.0, 255.0) as u8;
+    // Adjacent planks differ slightly in tone, like real boards.
+    let plank_tone = 0.93 + 0.07 * (((wall_x * 4.0) as u32 % 3) as f64) / 2.0;
+    let r = (base_r * brightness * side_factor * groove * plank_tone).clamp(0.0, 255.0) as u8;
+    let g = (base_g * brightness * side_factor * groove * plank_tone).clamp(0.0, 255.0) as u8;
+    let b = (base_b * brightness * side_factor * groove * plank_tone).clamp(0.0, 255.0) as u8;
     Color::rgb(r, g, b)
 }
 
@@ -375,9 +503,23 @@ fn cell_hash(wx: f64, wy: f64) -> u32 {
     tile_ix.wrapping_mul(2654435761) ^ tile_iy.wrapping_mul(2246822519)
 }
 
-/// Per-material floor colouring (Issue #38). Bases are anime-2005 palette
-/// approximations: tatami #C6BE7E, corridor/kitchen boards #9A6B42, wet
-/// areas pale tile, genkan stone #9B968C.
+/// Fine deterministic 2D grain hash in [0, 1) for plaster / mortar
+/// speckle (Issue #10).
+fn fine_grain(x: f64, y: f64, scale: f64, seed: u32) -> f64 {
+    let gx = (x * scale) as u32;
+    let gy = (y * scale) as u32;
+    let h = gx
+        .wrapping_mul(374761393)
+        .wrapping_add(gy.wrapping_mul(668265263))
+        .wrapping_add(seed.wrapping_mul(974634211));
+    ((h % 1000) as f64) / 1000.0
+}
+
+/// Per-material floor colouring (Issue #38; material detail refined
+/// against the anime interiors in Issue #10). Bases are anime-2005
+/// palette approximations: tatami #C6BE7E with dark-green heri cloth
+/// #2F4A3A, corridor/kitchen boards #9A6B42, wet areas pale tile,
+/// genkan sanwado stone #9B968C.
 fn floor_kind_color(kind: FloorKind, wx: f64, wy: f64, brightness: f64) -> Color {
     let base = match kind {
         FloorKind::Tatami => Color::rgb(198, 190, 126),
@@ -387,60 +529,103 @@ fn floor_kind_color(kind: FloorKind, wx: f64, wy: f64, brightness: f64) -> Color
     };
     let tx = wx.fract().abs();
     let ty = wy.fract().abs();
-    let on_grid = tx < 0.045 || tx > 0.955 || ty < 0.045 || ty > 0.955;
     let hash = cell_hash(wx, wy);
     let variation = 0.95 + 0.05 * ((hash % 100) as f64 / 100.0);
-    let factor = match kind {
-        // Tatami edging is dark (deep green-brown): strong cell borders.
+    match kind {
         FloorKind::Tatami => {
-            if on_grid {
-                0.45
-            } else {
-                variation
+            // Heri edging (Issue #10): the cloth band runs along the
+            // mat's two long edges only — a full four-sided dark grid
+            // reads as tiles, not tatami. The short edges keep just a
+            // seam line.
+            if ty < 0.07 || ty > 0.93 {
+                let heri = Color::rgb(47, 74, 58);
+                return heri.darken(brightness * variation);
             }
+            if tx < 0.03 || tx > 0.97 {
+                return base.darken(brightness * variation * 0.78);
+            }
+            // Igusa weave: fine striations across the mat.
+            let weave = 0.98 + 0.035 * (((wy * 56.0) as u32 % 2) as f64);
+            // A whisper of lengthwise fibre variation.
+            let fibre = 0.98 + 0.04 * fine_grain(wx, wy, 9.0, 11);
+            base.darken(brightness * variation * weave * fibre)
         }
         FloorKind::Wood => {
-            let plank_line = (ty * 6.0).fract() < 0.08;
-            if plank_line {
-                variation * 0.75
-            } else if on_grid {
-                variation * 0.88
-            } else {
-                variation
+            // Corridor boards (Issue #10): four wide boards per cell
+            // running along x, continuous across cell borders (no
+            // per-cell grid), with long grain streaks and one staggered
+            // cross joint per board.
+            let plank = (ty * 4.0) as u32;
+            let seam = (ty * 4.0).fract() < 0.07;
+            let joint_seed = hash ^ plank.wrapping_mul(40503);
+            let joint_x = ((joint_seed % 80) as f64) / 80.0;
+            let on_joint = (tx - joint_x).abs() < 0.012;
+            let grain = 0.96
+                + 0.05
+                    * (wx * 3.0 + (joint_seed % 17) as f64).sin()
+                    * (0.5 + 0.5 * (wy * 44.0).sin());
+            let plank_tone = 0.94 + 0.09 * (((hash >> 3) + plank) % 10) as f64 / 10.0;
+            let mut factor = variation * grain * plank_tone;
+            if seam {
+                factor *= 0.68;
             }
+            if on_joint {
+                factor *= 0.72;
+            }
+            base.darken(brightness * factor)
         }
         FloorKind::Water => {
-            let checker = if (wx.floor() + wy.floor()) as i32 % 2 == 0 {
-                0.96
+            // Wet-area tiles (Issue #10): two smaller tiles per cell
+            // with grout lines, in two close pale tones.
+            let sub_x = (tx * 2.0) as u32;
+            let sub_y = (ty * 2.0) as u32;
+            let grout = (tx * 2.0).fract() < 0.06 || (ty * 2.0).fract() < 0.06;
+            let checker = if (sub_x + sub_y) % 2 == 0 { 0.95 } else { 1.02 };
+            if grout {
+                base.darken(brightness * 0.66)
             } else {
-                1.0
-            };
-            if on_grid {
-                checker * 0.7
-            } else {
-                checker * variation
+                base.darken(brightness * checker * variation)
             }
         }
         FloorKind::Stone => {
-            let rough = 0.88 + 0.12 * ((hash % 100) as f64 / 100.0);
-            if on_grid { rough * 0.8 } else { rough }
+            // Sanwado (Issue #10): big mortar slabs — joints every two
+            // cells, not a per-cell grid — with fine speckle and the
+            // occasional dark stone fleck.
+            let on_joint = (wx * 0.5).fract().abs() < 0.03
+                || (wx * 0.5).fract().abs() > 0.97
+                || (wy * 0.5).fract().abs() < 0.03
+                || (wy * 0.5).fract().abs() > 0.97;
+            let speckle = 0.93 + 0.13 * fine_grain(wx, wy, 14.0, 29);
+            let fleck = fine_grain(wx, wy, 5.0, 47);
+            let mut factor = variation * speckle;
+            if fleck > 0.93 {
+                factor *= 0.78;
+            }
+            if on_joint {
+                factor *= 0.74;
+            }
+            base.darken(brightness * factor)
         }
-    };
-    base.darken(brightness * factor)
+    }
 }
 
-fn ceiling_tile_color(wx: f64, wy: f64, base: Color, brightness: f64) -> Color {
-    // Panels span 4 cells; the seams are thin dark-wood trim lines
-    // (#6B4A2F blended into the off-white), not a grid of separate tiles.
-    let tx = (wx * 0.25).fract().abs();
-    let ty = (wy * 0.25).fract().abs();
-    let on_grid = !(0.03..=0.97).contains(&tx) || !(0.03..=0.97).contains(&ty);
-    if on_grid {
-        let mix = |c: u8, wood: f64| ((c as f64 * 0.55 + wood * 0.45) * brightness) as u8;
-        Color::rgb(mix(base.r, 107.0), mix(base.g, 74.0), mix(base.b, 47.0))
-    } else {
-        base.darken(brightness)
+fn ceiling_tile_color(_wx: f64, wy: f64, base: Color, brightness: f64) -> Color {
+    // Washitsu board ceiling (Issue #10): pale boards half a cell wide
+    // running along x, with thin seams between boards and a faint
+    // per-board tone step — the board ceiling of the anime interiors,
+    // kept in the warm off-white family. Cross battens were tried and
+    // dropped: at this renderer's ceiling projection a batten straight
+    // ahead smears into a grey stripe hanging over the view.
+    // The seam darkening must stay faint: a seam straight ahead is
+    // magnified by the ceiling projection into a wide band, so a
+    // strong seam reads as a stain rather than a board joint.
+    let board = (wy * 2.0) as u32;
+    let seam = (wy * 2.0).fract() < 0.025 || (wy * 2.0).fract() > 0.985;
+    if seam {
+        return base.darken(brightness * 0.95);
     }
+    let tone = 0.99 + 0.02 * ((board % 4) as f64) / 3.0;
+    base.darken(brightness * tone)
 }
 
 /// Warm off-white indoor ceiling (#EFE9DC). The previous sky blue
@@ -553,8 +738,63 @@ mod tests {
     #[test]
     fn ceiling_is_warm_indoor_off_white() {
         let tex = NobiscuitTextures::default();
-        // (2.5, 2.5) is away from the 4-cell panel seams.
-        assert_eq!(tex.sample_ceiling(2.5, 2.5, 1.0), Color::rgb(239, 233, 220));
+        // (2.5, 2.25) is mid-board: away from the board seams (which
+        // sit at half-cell boundaries since Issue #10). The ceiling
+        // stays in the warm off-white family —
+        // r >= g >= b, bright, never sky blue.
+        let c = tex.sample_ceiling(2.5, 2.25, 1.0);
+        assert!(
+            c.r >= 225 && c.r >= c.g && c.g >= c.b && c.r - c.b >= 10,
+            "ceiling not warm off-white: {c:?}"
+        );
+        // A board seam is darker than the board face.
+        let seam = tex.sample_ceiling(2.5, 2.5, 1.0);
+        assert!(seam.r < c.r, "board seam not darker: {seam:?} vs {c:?}");
+    }
+
+    #[test]
+    fn tatami_heri_only_on_long_edges() {
+        let kinds = Rc::new(vec![FloorKind::Tatami]);
+        let tex = NobiscuitTextures::with_floor_kinds(kinds, 1, 0);
+        // Centre of the mat: straw colour.
+        let centre = tex.sample_floor(0.5, 0.5, 1.0);
+        assert!(
+            centre.r > centre.b && centre.r > 150,
+            "not straw: {centre:?}"
+        );
+        // Long edge (y near 0): the dark-green heri cloth.
+        let heri = tex.sample_floor(0.5, 0.03, 1.0);
+        assert!(
+            heri.g > heri.r && heri.r < 80,
+            "heri not dark green: {heri:?}"
+        );
+        // Short edge: only a seam, still straw-family, not heri green.
+        let short = tex.sample_floor(0.01, 0.5, 1.0);
+        assert!(short.r > short.g, "short edge should stay straw: {short:?}");
+    }
+
+    #[test]
+    fn fusuma_pull_is_dark_bronze_near_the_stile() {
+        let tex = NobiscuitTextures::default();
+        // Even tile hash: pull on the right side.
+        let pull = tex.sample_wall(TILE_DOOR_FUSUMA, 0.90, 0.505, HitSide::Vertical, 1.0, 2);
+        assert!(
+            pull.r < 140 && pull.r > pull.b,
+            "pull not dark bronze: {pull:?}"
+        );
+        let paper = tex.sample_wall(TILE_DOOR_FUSUMA, 0.5, 0.5, HitSide::Vertical, 1.0, 2);
+        assert!(paper.r > 200, "fusuma paper too dark: {paper:?}");
+    }
+
+    #[test]
+    fn kitchen_door_panels_are_moulded() {
+        let tex = NobiscuitTextures::default();
+        let edge = tex.sample_wall(TILE_DOOR_KITCHEN, 0.5, 0.145, HitSide::Vertical, 1.0, 1);
+        let centre = tex.sample_wall(TILE_DOOR_KITCHEN, 0.5, 0.28, HitSide::Vertical, 1.0, 1);
+        assert!(
+            centre.r > edge.r + 20,
+            "panel centre should read lighter than its moulding edge: {centre:?} vs {edge:?}"
+        );
     }
 
     #[test]
