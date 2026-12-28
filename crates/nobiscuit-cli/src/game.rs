@@ -103,7 +103,15 @@ impl World {
         // with a fresh plan drawn from the advanced stream — a new plan
         // changes band rows and shaft positions, which per-attempt layout
         // redraws cannot — before giving up entirely.
+        // Caught panics would still be printed by the default panic
+        // hook, so silence it for the retry loop and restore it after;
+        // the final panic below (all plans exhausted) uses the restored
+        // hook and reports normally. World::new runs on the main thread
+        // during startup, so swapping the global hook here is safe.
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
         let mut last_panic = String::new();
+        let mut built_world = None;
         for _plan_attempt in 0..8 {
             let plan = WorldPlan::new(maze_w, maze_h, num_floors, rng);
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -124,10 +132,11 @@ impl World {
             }));
             match built {
                 Ok(floors) => {
-                    return World {
+                    built_world = Some(World {
                         floors,
                         current_floor: 0,
-                    };
+                    });
+                    break;
                 }
                 Err(payload) => {
                     last_panic = payload
@@ -138,7 +147,15 @@ impl World {
                 }
             }
         }
-        panic!("could not generate a connected {num_floors}-floor world in 8 plans: {last_panic}");
+        std::panic::set_hook(prev_hook);
+        match built_world {
+            Some(world) => world,
+            None => {
+                panic!(
+                    "could not generate a connected {num_floors}-floor world in 8 plans: {last_panic}"
+                );
+            }
+        }
     }
 
     /// Ordinary ground floors start at (1,1); a one-floor world starts on
