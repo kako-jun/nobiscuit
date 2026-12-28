@@ -24,8 +24,6 @@ All notable changes to nobiscuit are documented in this file. The format is base
   single-floor worlds start on the stairwell's top landing.
 - Door open state is now keyed per floor ((floor, x, y)); the old (x, y)-only
   key let a door's state leak onto the same coordinates of another floor.
-
-### Changed
 - House plans returned to the Nobi house room composition (#38): room interiors
   are now 3-5 x 3-4 cells (2-high beside the corridor) (was up to 9x9), laid out as bands of rooms with a
   width-2 corridor that spans only part of the floor (was a width-3 wall-to-wall

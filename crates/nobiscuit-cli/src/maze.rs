@@ -1328,6 +1328,16 @@ fn generate_goal_floor(
     let open_x = s.max_x() + 1;
     map.set(open_x, s.y, TILE_EMPTY);
     let avail = (width - 2).saturating_sub(open_x + 1) + 1;
+    // East of the opening the layout needs at least a corridor cell, the
+    // fusuma and a minimal room before the outer wall. Below that the
+    // writes would fall on/behind the outer wall and the GOAL would be
+    // dropped silently (NobiscuitMap::set ignores out-of-bounds), so
+    // fail loudly on sub-minimum widths instead.
+    assert!(
+        avail >= 4,
+        "goal floor too narrow: width {width}, stairwell ends at x={}",
+        s.max_x()
+    );
     let corridor_len = if avail >= 2 + 1 + 5 { 2 } else { 1 };
     let room_w = avail.saturating_sub(corridor_len + 1).max(1);
     for cy in s.y..=s.y + 1 {
@@ -1388,12 +1398,14 @@ pub fn generate_floor_full(
                 dir: 1,
             }
         } else {
-            plan.shafts.get(floor_index - 1).copied().unwrap_or(Shaft {
-                x: 2,
-                y: (height / 2).saturating_sub(1).max(1),
-                len: if width >= 21 { 4 } else { 2 },
-                dir: 1,
-            })
+            // The goal floor MUST be built around the same shaft as the
+            // top ordinary floor's up-staircase. Substituting any other
+            // shaft would silently desync the two floors and make the
+            // world unwinnable, so fail loudly instead.
+            plan.shafts
+                .get(floor_index - 1)
+                .copied()
+                .expect("world plan must contain the top boundary shaft for the goal floor")
         };
         let (map, mut shafts) = generate_goal_floor(width, height, &shaft);
         shafts[0].boundary = floor_index.saturating_sub(1);

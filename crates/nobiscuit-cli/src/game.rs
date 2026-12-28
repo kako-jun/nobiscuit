@@ -97,26 +97,48 @@ impl World {
     /// first (Issue #30), so every pair of adjacent floors shares the same
     /// staircase footprint at the same (x, y).
     pub fn new(num_floors: usize, maze_w: usize, maze_h: usize, rng: &mut impl Rng) -> Self {
-        let plan = WorldPlan::new(maze_w, maze_h, num_floors, rng);
-        let mut floors = Vec::new();
-
-        for i in 0..num_floors {
-            let (map, rooms, floor_kinds, shafts) =
-                maze::generate_floor_full(maze_w, maze_h, i, num_floors, &plan, rng);
-            let mut sprites = place_floor_items(&map, i == 0, rng);
-            place_furniture(&map, &rooms, &mut sprites, rng);
-            floors.push(Floor {
-                map,
-                sprites,
-                floor_kinds: Rc::new(floor_kinds),
-                shafts,
-            });
+        // Floor generation verifies connectivity per floor and gives up
+        // (panics) if one plan cannot produce a connected floor in 100
+        // attempts. That is a plan-level failure, so catch it and retry
+        // with a fresh plan drawn from the advanced stream — a new plan
+        // changes band rows and shaft positions, which per-attempt layout
+        // redraws cannot — before giving up entirely.
+        let mut last_panic = String::new();
+        for _plan_attempt in 0..8 {
+            let plan = WorldPlan::new(maze_w, maze_h, num_floors, rng);
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut floors = Vec::new();
+                for i in 0..num_floors {
+                    let (map, rooms, floor_kinds, shafts) =
+                        maze::generate_floor_full(maze_w, maze_h, i, num_floors, &plan, rng);
+                    let mut sprites = place_floor_items(&map, i == 0, rng);
+                    place_furniture(&map, &rooms, &mut sprites, rng);
+                    floors.push(Floor {
+                        map,
+                        sprites,
+                        floor_kinds: Rc::new(floor_kinds),
+                        shafts,
+                    });
+                }
+                floors
+            }));
+            match built {
+                Ok(floors) => {
+                    return World {
+                        floors,
+                        current_floor: 0,
+                    };
+                }
+                Err(payload) => {
+                    last_panic = payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "unknown generation failure".to_string());
+                }
+            }
         }
-
-        World {
-            floors,
-            current_floor: 0,
-        }
+        panic!("could not generate a connected {num_floors}-floor world in 8 plans: {last_panic}");
     }
 
     /// Ordinary ground floors start at (1,1); a one-floor world starts on
@@ -172,6 +194,14 @@ impl World {
     /// that is not a staircase exit simply blocks the step. Turning around
     /// anywhere on a staircase and walking back works through the same
     /// rule in reverse.
+    ///
+    /// The rule is deliberately permissive about WHICH shaft cell the
+    /// crossing happens at; it is safe because of generation invariants:
+    /// the rows just outside a footprint are inter-band wall rows with no
+    /// openings at footprint columns, and the only same-column opening on
+    /// either floor is the entry column (foot on the lower floor, top on
+    /// the upper). A generator change that breaks those invariants could
+    /// turn this into a leak, so keep them in mind when touching maze.rs.
     pub fn resolve_move(&self, x: i32, y: i32, dx: i32, dy: i32) -> Option<(usize, i32, i32)> {
         let (tx, ty) = (x + dx, y + dy);
         if !self.current_map().is_solid(tx, ty) {

@@ -113,7 +113,7 @@ const TILE_WINDOW_PASS:  u8 = 12;
 | Pickup distance | 0.5 | World units to pick up item |
 | Minimap scale | 2 | Pixels per map tile |
 | Minimap alpha | 0.4 | Overlay transparency |
-| Room interior | Width 3–5, height 3–4 cells (2 for corridor-band side rooms) | Scale set by the owner's 2026-12-28 ruling (Nobi-house likeness over Issue #4's original dimensions); axes segmented by random compositions of pitches 4–6 (width) / 4–5 (height) so smaller rooms occur; rooms are structured with tatami modules and role furniture so they do not read as empty halls |
+| Room interior | Width 3–5, height 3–4 cells (2 for corridor-band side rooms; at the API-only 15x13 minimum, room bands also squeeze to height 2 — game tiers start at 25x19 for multi-floor plans) | Scale set by the owner's 2026-12-28 ruling (Nobi-house likeness over Issue #4's original dimensions); axes segmented by random compositions of pitches 4–6 (width) / 4–5 (height) so smaller rooms occur; rooms are structured with tatami modules and role furniture so they do not read as empty halls |
 | Room roles | 1 genkan, 1 living, water set (toilet/bath/kitchen), rest bedrooms | Assigned per floor; extra water sets every 24 rooms. Roles decide door type and floor material |
 | Main corridor | Width 2, partial span | Reserved band covering part of the floor (not wall to wall); at least two room entrances on each side on standard maps |
 | Shared-wall openings | 1 per region pair | Jambs preserved; opening type is consistent (door<->door, window<->window, stairs<->stairs, never mixed) |

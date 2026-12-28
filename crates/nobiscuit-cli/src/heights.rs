@@ -160,6 +160,51 @@ mod tests {
     }
 
     #[test]
+    fn two_shafts_on_one_floor_do_not_leak_into_each_other() {
+        // A middle floor carries two staircases in disjoint bands; each
+        // one's corner range must leave the other's cells flat, and the
+        // flat floor between them must stay flat.
+        let hm = NobiscuitHeightMap::new(vec![
+            ShaftOnFloor {
+                shaft: Shaft {
+                    x: 5,
+                    y: 4,
+                    len: 4,
+                    dir: 1,
+                },
+                end: StairEnd::Upper,
+                boundary: 0,
+            },
+            ShaftOnFloor {
+                shaft: Shaft {
+                    x: 8,
+                    y: 12,
+                    len: 4,
+                    dir: -1,
+                },
+                end: StairEnd::Lower,
+                boundary: 1,
+            },
+        ]);
+        // Between the two shafts: fully flat.
+        assert_eq!(hm.cell_heights(7, 8).floor, [0.0; 4]);
+        assert_eq!(hm.cell_heights(7, 8).ceil, [1.0; 4]);
+        // Second shaft (dir=-1) foot is its eastmost column (x=13).
+        assert_eq!(hm.floor_height_at(13.5, 12.5), 0.0);
+        assert_eq!(hm.floor_height_at(8.5, 12.5), 1.0);
+        // Headroom is exactly 1 everywhere on both shafts.
+        for (x, y) in [(6, 4), (9, 5), (9, 12), (12, 13)] {
+            let ch = hm.cell_heights(x, y);
+            for i in 0..4 {
+                assert!(
+                    (ch.ceil[i] - ch.floor[i] - 1.0).abs() < 1e-9,
+                    "cell ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mirrored_shaft_rises_toward_negative_x() {
         let hm = NobiscuitHeightMap::new(vec![ShaftOnFloor {
             shaft: shaft(-1),

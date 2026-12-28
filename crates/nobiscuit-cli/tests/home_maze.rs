@@ -750,67 +750,83 @@ fn resolve_move_never_crosses_a_plain_wall() {
     let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(42));
     assert_eq!(world.resolve_move(1, 1, 0, -1), None);
     assert_eq!(world.resolve_move(1, 1, -1, 0), None);
+    // Beside a staircase: stepping sideways out of the shaft's north row
+    // hits the inter-band wall row on BOTH floors, so it must block too
+    // (no leak through the shaft's side wall).
+    let s = world.floors[0]
+        .shafts
+        .iter()
+        .find(|s| s.end == maze::StairEnd::Lower)
+        .unwrap()
+        .shaft;
+    let mid_x = s.foot_col() as i32 + s.dir * 2;
+    assert_eq!(world.resolve_move(mid_x, s.y as i32, 0, -1), None);
+    // ...while stepping along the south row inside the shaft is a plain
+    // same-floor move, not a crossing.
+    assert_eq!(
+        world.resolve_move(mid_x, s.y as i32, 0, 1),
+        Some((0, mid_x, s.y as i32 + 1))
+    );
+    // Floor-0 Upper-end guard: in a one-floor world the goal shaft's
+    // sealed foot end must block (no underflow, no crossing to floor -1).
+    let one = game::World::new(1, 15, 13, &mut StdRng::seed_from_u64(42));
+    let gs = one.floors[0].shafts[0].shaft;
+    assert_eq!(
+        one.resolve_move(gs.foot_col() as i32, gs.y as i32, -gs.dir, 0),
+        None
+    );
 }
 
 #[test]
 fn whole_world_is_one_connected_space_via_staircases() {
-    // BFS over (floor, x, y) using the same rule as resolve_move, except
-    // doors count as passable (they auto-open when the player is adjacent
-    // in the real game). Every walkable cell of every floor must be
-    // reached from the ground-floor spawn — the staircases are the only
-    // way between floors, so this fails if any shaft is sealed.
-    for seed in [0, 3, 42] {
-        let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(seed));
-        let passable = |f: usize, x: i32, y: i32| {
-            let m = &world.floors[f].map;
-            !m.is_solid(x, y) || m.get(x, y).is_some_and(door)
-        };
-        let mut seen: HashSet<(usize, i32, i32)> = HashSet::new();
-        let mut q = VecDeque::from([(0usize, 1i32, 1i32)]);
-        seen.insert((0, 1, 1));
-        while let Some((f, x, y)) = q.pop_front() {
-            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let (tx, ty) = (x + dx, y + dy);
-                let mut targets = vec![];
-                if passable(f, tx, ty) {
-                    targets.push(f);
-                } else {
-                    for sof in &world.floors[f].shafts {
-                        let nf = match sof.end {
-                            maze::StairEnd::Lower => f + 1,
-                            maze::StairEnd::Upper => {
-                                if f == 0 {
-                                    continue;
-                                }
-                                f - 1
-                            }
-                        };
-                        if nf >= world.floors.len() {
-                            continue;
+    // BFS over (floor, x, y) driven by the REAL World::resolve_move —
+    // not a re-implementation of its rule — so a divergence in the game
+    // code fails here. Doors are pre-opened in the maps because they
+    // auto-open when the player is adjacent in the real game, and
+    // resolve_move (correctly) treats a closed door as solid. Every
+    // walkable cell of every floor must be reached from the ground-floor
+    // spawn; the staircases are the only way between floors, so this
+    // fails if any shaft is sealed or any plan shape disconnects.
+    let tiers: &[(&[u64], usize, usize, usize)] = &[
+        (&[0, 3, 42], 25, 19, 2),
+        (&[0, 3, 42], 31, 25, 3),
+        (&[0, 42], 51, 41, 5),
+        (&[42], 121, 91, 12),
+    ];
+    for &(seeds, w, h, floors) in tiers {
+        for &seed in seeds {
+            let mut world = game::World::new(floors, w, h, &mut StdRng::seed_from_u64(seed));
+            for floor in &mut world.floors {
+                for yy in 0..floor.map.height() {
+                    for xx in 0..floor.map.width() {
+                        if floor.map.get(xx as i32, yy as i32).is_some_and(door) {
+                            floor.map.set(xx, yy, TILE_EMPTY);
                         }
-                        let in_shaft = |cx: i32, cy: i32| {
-                            cx >= 0 && cy >= 0 && sof.shaft.contains(cx as usize, cy as usize)
-                        };
-                        if (in_shaft(x, y) || in_shaft(tx, ty)) && passable(nf, tx, ty) {
-                            targets.push(nf);
-                        }
-                    }
-                }
-                for nf in targets {
-                    if seen.insert((nf, tx, ty)) {
-                        q.push_back((nf, tx, ty));
                     }
                 }
             }
-        }
-        for (f, floor) in world.floors.iter().enumerate() {
-            for yy in 0..floor.map.height() {
-                for xx in 0..floor.map.width() {
-                    if passable(f, xx as i32, yy as i32) {
-                        assert!(
-                            seen.contains(&(f, xx as i32, yy as i32)),
-                            "unreachable cell floor={f} ({xx},{yy}) seed={seed}"
-                        );
+            let mut seen: HashSet<(usize, i32, i32)> = HashSet::new();
+            let mut q = VecDeque::from([(0usize, 1i32, 1i32)]);
+            seen.insert((0, 1, 1));
+            while let Some((f, x, y)) = q.pop_front() {
+                world.current_floor = f;
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    if let Some(n) = world.resolve_move(x, y, dx, dy) {
+                        if seen.insert(n) {
+                            q.push_back(n);
+                        }
+                    }
+                }
+            }
+            for (f, floor) in world.floors.iter().enumerate() {
+                for yy in 0..floor.map.height() {
+                    for xx in 0..floor.map.width() {
+                        if !floor.map.is_solid(xx as i32, yy as i32) {
+                            assert!(
+                                seen.contains(&(f, xx as i32, yy as i32)),
+                                "unreachable cell floor={f} ({xx},{yy}) seed={seed} {w}x{h}x{floors}"
+                            );
+                        }
                     }
                 }
             }
