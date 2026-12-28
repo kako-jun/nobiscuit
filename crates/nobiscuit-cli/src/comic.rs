@@ -132,8 +132,11 @@ mod tests {
         // numbers themselves, not just their relationships, so a
         // silent change of TONE_BANDS or the density formula fails.
         assert_eq!(TONE_BANDS, 6);
-        let densities: Vec<f64> = (0..TONE_BANDS).map(band_density).collect();
-        assert_eq!(densities, vec![1.0, 0.8, 0.6, 0.4, 0.2, 0.0]);
+        let expected = [1.0, 0.8, 0.6, 0.4, 0.2, 0.0];
+        for (band, &want) in expected.iter().enumerate() {
+            let got = band_density(band);
+            assert!((got - want).abs() < 1e-9, "band {band}: {got} != {want}");
+        }
         // Ink pixels per 4x4 Bayer period, per band.
         let counts: Vec<usize> = (0..TONE_BANDS).map(|b| ink_count(band_centre(b))).collect();
         assert_eq!(counts, vec![16, 13, 10, 6, 3, 0]);
