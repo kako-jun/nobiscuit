@@ -109,8 +109,9 @@ const TILE_WINDOW_PASS:  u8 = 12;
 | Turn speed | 6.0 | 90° turns per second (animation) |
 | Control modes | Classic (default) / Modern, toggled with C | Modern: continuous movement at 3.5 tiles/sec, free-angle turning at 2.2 rad/sec, circle collision radius 0.25 with wall sliding; floor switching still goes through `World::resolve_move` per blocked axis (`World::free_move_axis`), so staircases, closed doors and walls behave exactly as in Classic (Issue #12) |
 | Hunger drain | 0.02/sec | ~50 seconds to starve |
-| Biscuit restore | 0.15 | Hunger restored per biscuit |
-| Biscuit density | ~30% | Fraction of empty tiles with biscuits |
+| Biscuit restore | 0.30 | Hunger restored per biscuit (raised from 0.15 in Issue #42 to offset sparser density) |
+| Biscuit count | 4.5 × √(empty tiles) per floor, capped at 1/3 of empty tiles, min 5 | Tapering count so world totals grow sublinearly with size (Issue #42): seed-42 totals 74 / 189 / 622 / 1,687 / 4,027 across the 25x19x2F – 121x91x12F tiers, vs 85 / 274 / 1,531 / 6,637 / 23,734 under the old flat 1/3 density |
+| Biscuit reveal flash | 0.75 s, every 5th biscuit | Full-map reveal on pickup (Issue #42); worst-case revealed share of walking time ≤ 20%. The M-key minimap (3 s, 0.03 hunger cost) is unchanged |
 | Pickup distance | 0.5 | World units to pick up item |
 | Minimap scale | 2 | Pixels per map tile |
 | Minimap alpha | 0.4 | Overlay transparency |

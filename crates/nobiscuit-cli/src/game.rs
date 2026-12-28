@@ -66,7 +66,29 @@ pub fn maze_params_from_spins(spins: u32) -> MazeParams {
 }
 
 const MINIMAP_M_KEY_DURATION: f64 = 3.0;
-const MINIMAP_BISCUIT_DURATION: f64 = 2.0;
+/// Biscuit reveal flash duration (Issue #42, was 2.0 s on every pickup).
+pub const MINIMAP_BISCUIT_DURATION: f64 = 0.75;
+/// Only every BISCUIT_REVEAL_EVERY-th biscuit triggers the reveal flash
+/// (Issue #42). Biscuits are never denser than 1 per 3 empty cells and
+/// classic movement covers 4 tiles/s, so even on the densest floor a
+/// pickup occurs at most once per ~0.75 s of walking; the expected
+/// revealed share of walking time is therefore at most
+/// (0.75 / 5) / 0.75 = 20%, and far less on larger, sparser floors.
+pub const BISCUIT_REVEAL_EVERY: u32 = 5;
+/// Hunger restored per biscuit (Issue #42: raised from 0.15 to offset
+/// the sparser biscuit density on large floors; the 0.02/s drain is
+/// unchanged, so long backtracks through eaten areas still pressure
+/// the player).
+pub const BISCUIT_HUNGER_RESTORE: f64 = 0.30;
+/// Biscuits per floor = BISCUIT_COUNT_FACTOR * sqrt(empty cells),
+/// capped at the old flat density of 1/3 of empty cells (Issue #42).
+/// The square root makes the world total taper as worlds grow: seed 42
+/// totals go from 85 / 274 / 1,531 / 6,637 / 23,734 (flat 1/3) to
+/// 74 / 189 / 622 / 1,687 / 4,027 across the spins tiers, while small
+/// floors keep nearly their old liveliness.
+pub const BISCUIT_COUNT_FACTOR: f64 = 4.5;
+/// A floor always holds at least this many biscuits (Issue #42).
+pub const MIN_BISCUITS_PER_FLOOR: usize = 5;
 const MINIMAP_HUNGER_COST: f64 = 0.03;
 pub const FADE_DURATION: f64 = 3.0;
 
@@ -344,9 +366,14 @@ fn place_floor_items(map: &dyn TileMap, is_ground_floor: bool, rng: &mut impl Rn
         }
     }
 
-    // Place biscuits on ~30% of empty cells
+    // Place biscuits: BISCUIT_COUNT_FACTOR * sqrt(empty cells) per
+    // floor, capped at the old flat 1/3 density and floored at
+    // MIN_BISCUITS_PER_FLOOR, so totals taper with world size (#42).
     empties.shuffle(rng);
-    let biscuit_count = (empties.len() / 3).max(5);
+    let biscuit_count = ((BISCUIT_COUNT_FACTOR * (empties.len() as f64).sqrt()) as usize)
+        .min(empties.len() / 3)
+        .max(MIN_BISCUITS_PER_FLOOR)
+        .min(empties.len());
     for &(x, y) in empties.iter().take(biscuit_count) {
         sprites.push(Sprite {
             x: x as f64 + 0.5,
@@ -647,11 +674,15 @@ impl GameState {
             if dist < pickup_dist && s.sprite_type == SPRITE_BISCUIT {
                 sprites.swap_remove(i);
                 self.biscuits_eaten += 1;
-                self.hunger = (self.hunger + 0.15).min(1.0);
+                self.hunger = (self.hunger + BISCUIT_HUNGER_RESTORE).min(1.0);
                 self.message = Some(("*crunch*".to_string(), 1.0));
-                // Biscuit reveal flash: show full map for 2 seconds
-                if !self.debug_mode {
-                    self.minimap_timer = MINIMAP_BISCUIT_DURATION;
+                // Biscuit reveal flash (Issue #42): only every
+                // BISCUIT_REVEAL_EVERY-th biscuit flashes the full map,
+                // so walking no longer keeps the map revealed. The
+                // flash never shortens a longer display already
+                // running (e.g. the paid M-key minimap).
+                if !self.debug_mode && self.biscuits_eaten % BISCUIT_REVEAL_EVERY == 0 {
+                    self.minimap_timer = self.minimap_timer.max(MINIMAP_BISCUIT_DURATION);
                     self.minimap_reveal_all = true;
                     self.show_minimap = true;
                 }
