@@ -1,3 +1,4 @@
+mod comic;
 mod game;
 mod heights;
 mod input;
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use termray::{Color, Framebuffer, TileMap, render_floor_ceiling, render_walls};
 
+use crate::comic::RenderMode;
 use crate::game::{EndingPhase, FADE_DURATION, GamePhase, GameState, World};
 use crate::input::{GameInput, poll_input};
 use crate::player::{Player, PlayerMode};
@@ -71,6 +73,7 @@ fn main() {
     let mut world = World::new(1, 15, 13, &mut StdRng::seed_from_u64(0));
     let (start_x, start_y) = world.start_position();
     let mut player = Player::new(start_x, start_y);
+    let mut render_mode = RenderMode::default();
     let mut state = GameState::new();
     state.phase = GamePhase::GaragaraStart {
         spins: 0,
@@ -136,6 +139,7 @@ fn main() {
                         | GameInput::TurnRight
                         | GameInput::ToggleMinimap
                         | GameInput::ToggleControlMode
+                        | GameInput::ToggleRenderMode
                         | GameInput::Retry
                         | GameInput::Decline
                         | GameInput::AnyKey,
@@ -165,6 +169,10 @@ fn main() {
                                 PlayerMode::Modern => "MODERN",
                             };
                             state.message = Some((label.to_string(), 1.5));
+                        }
+                        Some(GameInput::ToggleRenderMode) => {
+                            render_mode = render_mode.toggle();
+                            state.message = Some((render_mode.label().to_string(), 1.5));
                         }
                         _ => {}
                     }
@@ -277,6 +285,7 @@ fn main() {
 
         // Render
         fb.clear(Color::default());
+        let is_comic = render_mode == RenderMode::Comic;
 
         match state.phase {
             GamePhase::GaragaraStart { spins, shake_timer } => {
@@ -287,7 +296,7 @@ fn main() {
                     EndingPhase::Result(timer) => {
                         // Black screen with result text
                         if !state.is_alive {
-                            ui::render_game_over_screen(&mut fb, timer);
+                            ui::render_game_over_screen(&mut fb, timer, is_comic);
                         } else {
                             ui::render_clear_screen(
                                 &mut fb,
@@ -295,6 +304,7 @@ fn main() {
                                 state.biscuits_eaten,
                                 state.elapsed_time,
                                 state.floors_visited.len(),
+                                is_comic,
                             );
                         }
                     }
@@ -363,22 +373,27 @@ fn main() {
                                 player.camera.angle,
                                 visited_floor,
                                 reveal_all,
+                                is_comic,
                             );
                         }
 
-                        // HUD: hunger bar (always visible) + floor indicator (only with minimap)
-                        ui::render_hunger_bar(&mut fb, state.hunger);
+                        // HUD: hunger bar + render mode badge (always visible) + floor indicator (with minimap)
+                        ui::render_hunger_bar(&mut fb, state.hunger, is_comic);
+                        ui::render_mode_indicator(&mut fb, render_mode.label(), is_comic);
                         if state.show_minimap {
                             ui::render_floor_indicator(
                                 &mut fb,
                                 world.current_floor + 1,
                                 world.floors.len(),
+                                is_comic,
                             );
                         }
 
                         // Message display
                         if let Some((ref text, _)) = state.message {
-                            let msg_color = if state.is_alive {
+                            let msg_color = if is_comic {
+                                Color::rgb(255, 255, 255)
+                            } else if state.is_alive {
                                 Color::rgb(255, 255, 200)
                             } else {
                                 Color::rgb(255, 80, 80)
@@ -402,6 +417,11 @@ fn main() {
                     }
                 }
             }
+        }
+
+        // Final framebuffer post-process for comic mode (Issue #46)
+        if is_comic {
+            comic::apply(&mut fb);
         }
 
         // Present to terminal

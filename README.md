@@ -52,6 +52,7 @@ cargo build --release
 | D / Right | Turn right |
 | M | Toggle minimap |
 | C | Toggle control mode (Classic / Modern) |
+| T | Toggle render mode (Color / Comic B&W screentone) |
 | Q / Esc | Quit |
 
 ## Requirements

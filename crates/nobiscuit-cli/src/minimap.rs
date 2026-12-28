@@ -8,6 +8,7 @@ use crate::tiles::{
 const MINIMAP_SCALE: usize = 2;
 const MINIMAP_ALPHA: f64 = 0.4;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_minimap(
     fb: &mut Framebuffer,
     map: &dyn TileMap,
@@ -16,6 +17,7 @@ pub fn render_minimap(
     player_angle: f64,
     visited: &[Vec<bool>],
     reveal_all: bool,
+    comic: bool,
 ) {
     let map_pixel_w = map.width() * MINIMAP_SCALE;
     let map_pixel_h = map.height() * MINIMAP_SCALE;
@@ -75,25 +77,49 @@ pub fn render_minimap(
         }
     }
 
-    // Draw player dot (red, 3x3, slightly more opaque)
+    // Draw player dot (red 3x3 in color mode; high-contrast black ring with white
+    // center in comic mode so position stays unmistakable without color)
     let px = offset_x + (player_x * MINIMAP_SCALE as f64) as usize;
     let py = offset_y + (player_y * MINIMAP_SCALE as f64) as usize;
-    let player_color = Color::rgb(255, 50, 50);
-    for dy in 0..3_usize {
-        for ddx in 0..3_usize {
-            let draw_x = (px + ddx).saturating_sub(1);
-            let draw_y = (py + dy).saturating_sub(1);
-            fb.blend_pixel(draw_x, draw_y, player_color, 0.8);
+    if comic {
+        for dy in 0..3_usize {
+            for ddx in 0..3_usize {
+                let draw_x = (px + ddx).saturating_sub(1);
+                let draw_y = (py + dy).saturating_sub(1);
+                let c = if ddx == 1 && dy == 1 {
+                    Color::rgb(255, 255, 255)
+                } else {
+                    Color::rgb(0, 0, 0)
+                };
+                fb.set_pixel(draw_x, draw_y, c);
+            }
+        }
+    } else {
+        let player_color = Color::rgb(255, 50, 50);
+        for dy in 0..3_usize {
+            for ddx in 0..3_usize {
+                let draw_x = (px + ddx).saturating_sub(1);
+                let draw_y = (py + dy).saturating_sub(1);
+                fb.blend_pixel(draw_x, draw_y, player_color, 0.8);
+            }
         }
     }
 
     // Draw direction indicator (line from player, 5 pixels long)
-    let dir_color = Color::rgb(255, 255, 0);
+    let dir_color = if comic {
+        Color::rgb(255, 255, 255)
+    } else {
+        Color::rgb(255, 255, 0)
+    };
     for i in 1..=5 {
         let lx = px as f64 + player_angle.cos() * i as f64;
         let ly = py as f64 + player_angle.sin() * i as f64;
         if lx >= 0.0 && ly >= 0.0 {
-            fb.blend_pixel(lx as usize, ly as usize, dir_color, 0.8);
+            if comic {
+                fb.set_pixel(lx as usize, ly as usize, dir_color);
+            } else {
+                fb.blend_pixel(lx as usize, ly as usize, dir_color, 0.8);
+            }
         }
     }
 }
