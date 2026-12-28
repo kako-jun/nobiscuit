@@ -19,6 +19,16 @@ pub fn render_hunger_bar(fb: &mut Framebuffer, hunger: f64, comic: bool) {
     let x0 = BAR_MARGIN;
     let y0 = BAR_MARGIN;
 
+    // In comic mode, draw a 1px black outer halo around the hunger bar so it
+    // never vanishes against a bright white ceiling.
+    if comic {
+        for y in y0.saturating_sub(1)..=(y0 + BAR_HEIGHT).min(fb.height().saturating_sub(1)) {
+            for x in x0.saturating_sub(1)..=(x0 + BAR_WIDTH).min(fb.width().saturating_sub(1)) {
+                fb.set_pixel(x, y, Color::rgb(0, 0, 0));
+            }
+        }
+    }
+
     // Background
     let bg = if comic {
         Color::rgb(0, 0, 0)
@@ -31,13 +41,13 @@ pub fn render_hunger_bar(fb: &mut Framebuffer, hunger: f64, comic: bool) {
         }
     }
 
-    // Fill (green → yellow → red in color mode; solid white → halftone in comic mode)
+    // Fill (green → yellow → red in color mode; solid white → diagonal tone in comic mode)
     let fill_width = (hunger.clamp(0.0, 1.0) * BAR_WIDTH as f64) as usize;
     let fill_color = if comic {
         if hunger > 0.3 {
-            Color::rgb(220, 220, 220) // solid paper
+            Color::rgb(240, 240, 240) // solid paper
         } else {
-            Color::rgb(130, 130, 130) // 50% halftone warning
+            Color::rgb(95, 95, 95) // diagonal hatching warning
         }
     } else if hunger > 0.6 {
         Color::rgb(80, 200, 80) // green

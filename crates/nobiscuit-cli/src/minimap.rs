@@ -68,34 +68,15 @@ pub fn render_minimap(
                 continue;
             }
 
-            // In comic mode (Issue #46) the minimap switches to a
-            // grayscale palette whose values are spaced far apart.
-            // Blending at MINIMAP_ALPHA shrinks any palette gap to
-            // 0.4x, so only the widest gap is *guaranteed* to cross a
-            // tone band over any common background — wall (30) vs floor
-            // (175) — which keeps the map's structure readable. The
-            // remaining kinds are ordered by brightness (shoji /
-            // window-pass / fusuma brightest, stairs between wall and
-            // floor) and the markers sit at the extremes, so they
-            // separate from their surroundings in relative terms even
-            // where no band crossing is promised.
-            // (The colour palette's wall/floor luminance gap, once
-            // blended, is smaller than one band, which is why the
-            // colour palette cannot be reused here.)
-            let gray = |v: u8| Color::rgb(v, v, v);
             let color = if comic {
                 match tile {
-                    TILE_WALL => gray(30),
-                    TILE_WINDOW => gray(100),
-                    TILE_WINDOW_PASS => gray(215),
-                    TILE_SHOJI => gray(235),
-                    TILE_STAIRS_UP => gray(135),
-                    TILE_STAIRS_DOWN => gray(80),
-                    TILE_DOOR_FUSUMA => gray(200),
-                    TILE_DOOR_KITCHEN => gray(150),
-                    TILE_DOOR_TOILET => gray(120),
-                    TILE_DOOR_GENKAN => gray(55),
-                    _ => gray(175),
+                    TILE_WALL => Color::rgb(0, 0, 0),
+                    TILE_WINDOW | TILE_WINDOW_PASS | TILE_SHOJI => Color::rgb(170, 170, 170),
+                    TILE_STAIRS_UP | TILE_STAIRS_DOWN => Color::rgb(95, 95, 95),
+                    TILE_DOOR_FUSUMA | TILE_DOOR_KITCHEN | TILE_DOOR_TOILET | TILE_DOOR_GENKAN => {
+                        Color::rgb(130, 130, 130)
+                    }
+                    _ => Color::rgb(245, 245, 245),
                 }
             } else {
                 match tile {
@@ -117,7 +98,13 @@ pub fn render_minimap(
                 for px in 0..MINIMAP_SCALE {
                     let fx = offset_x + mx * MINIMAP_SCALE + px;
                     let fy = offset_y + my * MINIMAP_SCALE + py;
-                    fb.blend_pixel(fx, fy, color, MINIMAP_ALPHA);
+                    if comic {
+                        // Draw opaque tiles in comic mode so alpha blending does
+                        // not dissolve the minimap into background screentones.
+                        fb.set_pixel(fx, fy, color);
+                    } else {
+                        fb.blend_pixel(fx, fy, color, MINIMAP_ALPHA);
+                    }
                 }
             }
         }
@@ -151,9 +138,10 @@ pub fn render_minimap(
         }
     }
 
-    // Draw direction indicator (line from player, 5 pixels long)
+    // Draw direction indicator (line from player, 5 pixels long; black ink on
+    // white floors in comic mode so it stays sharp and readable)
     let dir_color = if comic {
-        Color::rgb(255, 255, 255)
+        Color::rgb(0, 0, 0)
     } else {
         Color::rgb(255, 255, 0)
     };
