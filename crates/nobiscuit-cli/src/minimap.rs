@@ -18,6 +18,7 @@ pub fn render_minimap(
     visited: &[Vec<bool>],
     reveal_all: bool,
     wrap: bool,
+    comic: bool,
 ) {
     // On a wrapping floor the marker position folds back into the map
     // (Issue #44): mid-crossing it can sit a fraction past the edge in
@@ -65,19 +66,43 @@ pub fn render_minimap(
                 continue;
             }
 
-            let color = match tile {
-                TILE_WALL => Color::rgb(40, 60, 40),
-                TILE_WINDOW => Color::rgb(80, 120, 180),
-                TILE_WINDOW_PASS => Color::rgb(80, 225, 200),
-                TILE_SHOJI => Color::rgb(240, 235, 220),
-                TILE_GOAL => Color::rgb(255, 215, 0),
-                TILE_STAIRS_UP => Color::rgb(200, 150, 50),
-                TILE_STAIRS_DOWN => Color::rgb(150, 100, 30),
-                TILE_DOOR_FUSUMA => Color::rgb(220, 210, 190),
-                TILE_DOOR_KITCHEN => Color::rgb(160, 120, 80),
-                TILE_DOOR_TOILET => Color::rgb(140, 110, 70),
-                TILE_DOOR_GENKAN => Color::rgb(100, 70, 40),
-                _ => Color::rgb(100, 140, 100),
+            // In comic mode (Issue #46) the minimap switches to a
+            // grayscale palette whose values are spaced far apart:
+            // after the alpha blend and the screentone post-process,
+            // adjacent tile kinds still land in different tone bands
+            // (the colour palette's wall/floor luminance gap is
+            // smaller than one band once blended at MINIMAP_ALPHA).
+            let gray = |v: u8| Color::rgb(v, v, v);
+            let color = if comic {
+                match tile {
+                    TILE_WALL => gray(30),
+                    TILE_WINDOW => gray(100),
+                    TILE_WINDOW_PASS => gray(215),
+                    TILE_SHOJI => gray(235),
+                    TILE_GOAL => gray(255),
+                    TILE_STAIRS_UP => gray(135),
+                    TILE_STAIRS_DOWN => gray(80),
+                    TILE_DOOR_FUSUMA => gray(200),
+                    TILE_DOOR_KITCHEN => gray(150),
+                    TILE_DOOR_TOILET => gray(120),
+                    TILE_DOOR_GENKAN => gray(55),
+                    _ => gray(175),
+                }
+            } else {
+                match tile {
+                    TILE_WALL => Color::rgb(40, 60, 40),
+                    TILE_WINDOW => Color::rgb(80, 120, 180),
+                    TILE_WINDOW_PASS => Color::rgb(80, 225, 200),
+                    TILE_SHOJI => Color::rgb(240, 235, 220),
+                    TILE_GOAL => Color::rgb(255, 215, 0),
+                    TILE_STAIRS_UP => Color::rgb(200, 150, 50),
+                    TILE_STAIRS_DOWN => Color::rgb(150, 100, 30),
+                    TILE_DOOR_FUSUMA => Color::rgb(220, 210, 190),
+                    TILE_DOOR_KITCHEN => Color::rgb(160, 120, 80),
+                    TILE_DOOR_TOILET => Color::rgb(140, 110, 70),
+                    TILE_DOOR_GENKAN => Color::rgb(100, 70, 40),
+                    _ => Color::rgb(100, 140, 100),
+                }
             };
 
             for py in 0..MINIMAP_SCALE {
@@ -90,10 +115,17 @@ pub fn render_minimap(
         }
     }
 
-    // Draw player dot (red, 3x3, slightly more opaque)
+    // Draw player dot (red, 3x3, slightly more opaque). In comic
+    // mode it is pure black — the darkest mark on the map — and the
+    // direction line is pure white, so both survive the tone pass
+    // by brightness and shape, not by hue (Issue #46).
     let px = offset_x + (player_x * MINIMAP_SCALE as f64) as usize;
     let py = offset_y + (player_y * MINIMAP_SCALE as f64) as usize;
-    let player_color = Color::rgb(255, 50, 50);
+    let player_color = if comic {
+        Color::rgb(0, 0, 0)
+    } else {
+        Color::rgb(255, 50, 50)
+    };
     for dy in 0..3_usize {
         for ddx in 0..3_usize {
             let draw_x = (px + ddx).saturating_sub(1);
@@ -103,7 +135,11 @@ pub fn render_minimap(
     }
 
     // Draw direction indicator (line from player, 5 pixels long)
-    let dir_color = Color::rgb(255, 255, 0);
+    let dir_color = if comic {
+        Color::rgb(255, 255, 255)
+    } else {
+        Color::rgb(255, 255, 0)
+    };
     for i in 1..=5 {
         let lx = px as f64 + player_angle.cos() * i as f64;
         let ly = py as f64 + player_angle.sin() * i as f64;

@@ -450,6 +450,7 @@ fn main() {
                                 visited_floor,
                                 reveal_all,
                                 torus_view.is_some(),
+                                display_mode == DisplayMode::Comic,
                             );
                         }
 

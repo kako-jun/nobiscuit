@@ -38,8 +38,9 @@ All notable changes to nobiscuit are documented in this file. The format is base
   each drawn at a fixed ink density with a 4x4 Bayer halftone, so
   the 3D view, minimap and HUD all become manga tones at once.
   Walls, floors and doors stay distinguishable by tone band, and
-  colour-coded UI (hunger bar, minimap goal/stairs/markers) remains
-  readable by length, shape and brightness band.
+  colour-coded UI remains readable: the hunger bar by length and
+  band, and the minimap via a comic-mode grayscale palette spaced
+  widely enough for its markers and tile kinds to survive the blend.
 - Room blocks (#47): role sets are placed as spatial blocks —
   composed parts of the house — instead of being scattered room by
   room. The water set (toilet / bath / kitchen) goes to one
