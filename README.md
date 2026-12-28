@@ -29,6 +29,10 @@ Inspired by Doraemon's "Home Maze" episode — wander through an endless house, 
   house has no perimeter to navigate by — seam crossings are ordinary paired doors,
   windows or open interiors, and the view, sprites and minimap all continue across
   the seam (the fixed goal floor is exempt)
+- Anomaly floors: occasionally a boundary grows 2–4 staircases side by side, a
+  cluster of rooms connects through nothing but doors, or one long wall turns
+  into a run of windows — placed uniformly at random, so the anomaly never
+  reveals where in the house you are
 - Biscuit sprites with hunger system
 - Semi-transparent minimap overlay
 - Floor indicator HUD

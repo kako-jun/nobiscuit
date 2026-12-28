@@ -7,6 +7,36 @@ All notable changes to nobiscuit are documented in this file. The format is base
 ## [Unreleased]
 
 ### Added
+- Anomaly floors (#45): the house occasionally breaks its own
+  uniformity, in three ways. A non-goal floor boundary rolls 4% to
+  carry a cluster of 2–4 staircases instead of one — same slot band
+  and direction, a real room in every gap, each shaft an ordinary
+  #30 staircase with an identical footprint on both floors (measured
+  on 3.3% of eligible boundaries at 31x25; the goal boundary always
+  stays single). Each floor independently rolls 5% for a door zone —
+  a region plus its wall neighbours whose shared openings are all
+  doors, placed nearest-first so doors land beside doors in runs
+  (measured on 3.8% of floors) — and 5% for a window run, one
+  straight interior wall line whose window-eligible pairs all open
+  as pass-through windows (measured on 6.3% of floors). About 15% of
+  floors show some anomaly. Placement is uniform-random — anchor
+  region, wall line and shaft slack are never derived from position —
+  so an anomaly never tells the player where in the house they are;
+  tests pin the rates and the spread across floor thirds. All
+  invariants hold on anomaly floors (type consistency, no
+  window-only-entrance room, pillar rules, torus/seam rules).
+  Pinned encounters at 31x25, 3 floors: seed 3 has two staircases on
+  boundary 0, seed 1 a door zone on floor 0, seed 46 a window run on
+  floor 0. Two latent guarantee flaws surfaced while pinning these:
+  the room-to-room door guarantee could be satisfied by a seam-only
+  pair (no interior door in the flat projection) or by a door the
+  pillar repair later removed — guarantees now prefer interior-wall
+  pairs and the repair never removes a floor's last interior
+  room-to-room door. Seed-42 biscuit totals shift again with the new
+  rng draws (189 -> 187, 1,688 -> 1,716, 4,029 -> 4,039); the
+  density taper is unchanged.
+
+### Added
 - Torus floors (#44): generated floors no longer have a perimeter.
   The left/right and top/bottom edges connect — walk off one edge and
   you arrive at the opposite edge — so the house has no identifiable
