@@ -25,8 +25,12 @@ All notable changes to nobiscuit are documented in this file. The format is base
   is exempt: its fixed template sits in VOID and keeps hard edges.
   Connectivity is now verified with a wrap-aware flood fill. Seed-42
   biscuit totals shift slightly on the largest tiers (622 -> 623,
-  1,687 -> 1,688, 4,027 -> 4,029) because seam openings add a few
-  empty cells; the smaller tiers are bit-identical.
+  1,687 -> 1,688, 4,027 -> 4,029): seam openings add a few empty
+  cells there, and the rng stream itself shifts (the decoration
+  scans now cover the ring lines and draw from it), which also moves
+  item/furniture placement and later floors' layouts. The smaller
+  tiers' totals are unchanged (74 / 189); their maps are not
+  bit-identical either — only the totals coincide.
 
 ### Added
 - Player control modes (#12, PR #37 by @xingmangzxy, rebased onto the

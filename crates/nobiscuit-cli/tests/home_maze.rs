@@ -1402,10 +1402,12 @@ fn biscuit_totals_taper_with_world_size() {
     // The spins=1 row has no guideline in the issue: the single-floor
     // world has only 17 empty cells, so it exercises the
     // MIN_BISCUITS_PER_FLOOR clamp rather than the formula.
-    // The exact totals were re-measured for Issue #44: the torus seam
-    // openings add a handful of EMPTY cells on large floors, which the
-    // sqrt formula turns into +1/+1/+2 biscuits on the three largest
-    // tiers (the smaller tiers are bit-identical).
+    // The exact totals were re-measured for Issue #44: on the three
+    // largest tiers they rise by +1/+1/+2 — seam openings add a
+    // handful of EMPTY cells there, and the rng stream shifts (the
+    // decoration scans now cover the ring lines), moving placement
+    // and later floors' layouts. The smaller tiers' totals coincide
+    // with the old ones; their maps are not bit-identical.
     let tiers: [(u32, usize, usize); 6] = [
         (1, 5, 5),
         (3, 85, 74),

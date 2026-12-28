@@ -224,9 +224,17 @@ impl World {
     }
 
     /// Height map of the given floor (its staircases as slopes).
+    /// Only torus floors get wrapping dimensions (Issue #44): the goal
+    /// floor's height map keeps the old unwrapped behaviour, like its
+    /// textures and minimap.
     pub fn height_map(&self, floor: usize) -> NobiscuitHeightMap {
         let f = &self.floors[floor];
-        NobiscuitHeightMap::new(f.shafts.clone(), f.map.width(), f.map.height())
+        let (w, h) = if f.torus {
+            (f.map.width(), f.map.height())
+        } else {
+            (0, 0)
+        };
+        NobiscuitHeightMap::new(f.shafts.clone(), w, h)
     }
 
     /// (width, height) of the current floor when it wraps around

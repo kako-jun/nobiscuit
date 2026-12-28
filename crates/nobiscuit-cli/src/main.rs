@@ -93,6 +93,10 @@ fn main() {
     }
 
     let mut last_frame = Instant::now();
+    // Reused across frames: the tiled sprite copies for torus-floor
+    // rendering (Issue #44), so the per-frame render does not allocate
+    // a fresh Vec of every copy.
+    let mut sprite_copies: Vec<termray::Sprite> = Vec::new();
 
     loop {
         let now = Instant::now();
@@ -217,13 +221,26 @@ fn main() {
                         }
                     }
 
-                    // Update fog of war
+                    // Update fog of war. Mid-crossing the camera can
+                    // sit a fraction past the edge (adjacent copy), so
+                    // on a torus floor the visited cell is the wrapped
+                    // one, not the clamped one (Issue #44).
                     let map_w = world.current_map().width();
                     let map_h = world.current_map().height();
+                    let (vis_x, vis_y) = match world.torus_dims() {
+                        Some((mw, mh)) => (
+                            player.camera.x.rem_euclid(mw as f64) as usize,
+                            player.camera.y.rem_euclid(mh as f64) as usize,
+                        ),
+                        None => (
+                            player.camera.x.max(0.0) as usize,
+                            player.camera.y.max(0.0) as usize,
+                        ),
+                    };
                     state.update_visited(
                         world.current_floor,
-                        player.camera.x.max(0.0) as usize,
-                        player.camera.y.max(0.0) as usize,
+                        vis_x,
+                        vis_y,
                         map_w,
                         map_h,
                         world.torus_dims().is_some(),
@@ -326,7 +343,7 @@ fn main() {
                             player.camera.fov,
                         );
                         render_camera.set_pitch(player.camera.pitch);
-                        let mut sprite_copies: Vec<termray::Sprite> = Vec::new();
+                        sprite_copies.clear();
                         let (render_map, sprite_slice): (&dyn TileMap, &[termray::Sprite]) =
                             match &torus_view {
                                 Some(view) => {

@@ -613,15 +613,23 @@ fn connect_regions(
             selected[i] = true;
             // A corridor<->corridor junction is an open passage, never a
             // window (Issue #33), so cc edges are excluded here.
-            is_window[i] =
-                !is_cc(e) && window_allowed(rooms, corridor_id, e.a, e.b) && rng.gen_bool(0.5);
+            // A same-region seam edge (a == b, Issue #44) always opens
+            // as plain interior, never as a window, so it must not be
+            // flagged as one — the guarantees below count flags.
+            is_window[i] = e.a != e.b
+                && !is_cc(e)
+                && window_allowed(rooms, corridor_id, e.a, e.b)
+                && rng.gen_bool(0.5);
             degree[e.a] += 1;
             degree[e.b] += 1;
             loops += 1;
         }
     }
 
-    let is_room_pair = |e: &Connection| e.a < rooms.len() && e.b < rooms.len();
+    // A same-region seam edge (a == b, Issue #44) is not a room PAIR:
+    // its opening is plain interior, so it can neither satisfy nor
+    // fulfil the room-to-room door guarantee below.
+    let is_room_pair = |e: &Connection| e.a != e.b && e.a < rooms.len() && e.b < rooms.len();
     // Keep at least one direct room-to-room door and, where an eligible
     // pair exists, at least one room-to-room window route.
     let mut forced: Vec<usize> = Vec::new();
@@ -649,7 +657,10 @@ fn connect_regions(
             .iter()
             .enumerate()
             .find(|(i, e)| {
-                !selected[*i] && !is_cc(e) && window_allowed(rooms, corridor_id, e.a, e.b)
+                !selected[*i]
+                    && e.a != e.b
+                    && !is_cc(e)
+                    && window_allowed(rooms, corridor_id, e.a, e.b)
             })
             .map(|(i, _)| i)
         {
@@ -1032,6 +1043,27 @@ fn repair_pillars(
         .filter(|(_, p)| **p == 1)
         .map(|(&c, _)| c)
         .collect();
+    // Seam crossings per axis (Issue #44): the repair must never take
+    // an axis's last crossing — loop removal below skips a pair that
+    // is its axis's sole crossing, and relocation keeps a pair on its
+    // own axis, so the per-axis guarantee placed before the repair
+    // still holds after it.
+    let pair_axis = |partner: &HashMap<(usize, usize), (usize, usize)>, c: (usize, usize)| {
+        partner
+            .get(&c)
+            .map(|&p| if c.1 == p.1 { SeamAxis::X } else { SeamAxis::Y })
+    };
+    let mut seam_axis_count: HashMap<SeamAxis, usize> = HashMap::new();
+    {
+        let mut counted: HashSet<(usize, usize)> = HashSet::new();
+        for &c in partner.keys() {
+            if counted.insert(c.min(partner[&c])) {
+                if let Some(axis) = pair_axis(partner, c) {
+                    *seam_axis_count.entry(axis).or_insert(0) += 1;
+                }
+            }
+        }
+    }
     for _ in 0..128 {
         let pillar = (0..height)
             .flat_map(|y| (0..width).map(move |x| (x, y)))
@@ -1047,13 +1079,24 @@ fn repair_pillars(
             })
             .filter(|&(x, y)| is_opening_tile(map.get(x as i32, y as i32)))
             .collect();
-        // 1) Remove an adjacent loop opening (both cells of a seam pair).
-        if let Some(&(x, y)) = neighbours.iter().find(|c| loop_cells.contains(c)) {
+        // 1) Remove an adjacent loop opening (both cells of a seam
+        // pair) — unless the pair is its axis's sole seam crossing.
+        if let Some(&(x, y)) = neighbours.iter().find(|c| {
+            loop_cells.contains(c)
+                && !matches!(
+                    pair_axis(partner, **c),
+                    Some(axis) if seam_axis_count.get(&axis).copied().unwrap_or(0) <= 1
+                )
+        }) {
+            let removed_axis = pair_axis(partner, (x, y));
             for c in opening_cells(partner, (x, y)) {
                 map.set(c.0, c.1, TILE_WALL);
                 loop_cells.retain(|&o| o != c);
                 opening_phase.remove(&c);
                 partner.remove(&c);
+            }
+            if let Some(axis) = removed_axis {
+                *seam_axis_count.entry(axis).or_insert(0) -= 1;
             }
             continue;
         }
@@ -1090,9 +1133,17 @@ fn repair_pillars(
                     break;
                 }
             } else {
-                // Alternative seam opening of the same pair.
+                // Alternative seam opening of the same pair, on the
+                // SAME axis: relocating an X pair onto a Y opening
+                // would silently take the X axis's crossing away.
+                let orig_axis = e
+                    .seam
+                    .iter()
+                    .find(|s| s.cells.contains(&(x, y)))
+                    .map(|s| s.axis);
                 let alt_seam = e.seam.iter().find(|s| {
-                    !cells.contains(&s.cells[0])
+                    Some(s.axis) == orig_axis
+                        && !cells.contains(&s.cells[0])
                         && s.cells
                             .iter()
                             .all(|&c| map.get(c.0 as i32, c.1 as i32) == Some(TILE_WALL))
@@ -1167,9 +1218,12 @@ fn decorate_walls(map: &mut NobiscuitMap, owner: &[usize], rng: &mut impl Rng) {
         if horizontal != horiz || horiz == vert {
             return false;
         }
+        // The opening-adjacency check wraps (Issue #44): a wall cell
+        // on the ring is torus-adjacent to the opposite ring line, so
+        // a shoji must not touch a seam opening across the seam either.
         !DIRS4
             .iter()
-            .any(|&(dx, dy)| is_opening((xi + dx) as usize, (yi + dy) as usize))
+            .any(|&(dx, dy)| is_opening(wrap_coord(xi + dx, width), wrap_coord(yi + dy, height)))
     };
 
     let mut placements: Vec<(usize, usize)> = Vec::new();
