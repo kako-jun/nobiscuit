@@ -6,6 +6,8 @@ mod game;
 mod heights;
 #[path = "../src/maze.rs"]
 mod maze;
+#[path = "../src/minimap.rs"]
+mod minimap;
 #[path = "../src/nobiscuit_map.rs"]
 mod nobiscuit_map;
 #[path = "../src/player.rs"]
@@ -383,16 +385,55 @@ fn world_items_and_stairs_reachable() {
     }
 }
 #[test]
-fn outer_ring_is_sealed() {
-    samples(|m, _, _, w, h| {
-        for x in 0..w {
-            assert_eq!(m.get(x as i32, 0), Some(TILE_WALL));
-            assert_eq!(m.get(x as i32, h as i32 - 1), Some(TILE_WALL));
-        }
+fn seam_pairs_are_consistent_and_each_axis_crosses() {
+    // Issue #44 replaces `outer_ring_is_sealed`: generated floors no
+    // longer have a sealed border ring. The two ring lines are
+    // torus-adjacent instead, and every seam pair must agree — both
+    // cells wall, or both opened with the same tile (door<->door,
+    // window<->window, open interior on both sides) — so a door never
+    // faces a wall or VOID across the seam. Each axis must also have
+    // at least one crossing, or the wrap would be theoretical only.
+    // (This oracle covers the legacy full-floor path via `samples`;
+    // the planned path is covered by the generator's own unit oracle
+    // and by `generated_worlds_wrap_and_stay_connected_on_the_torus`.)
+    let opened = |t: Option<u8>| {
+        matches!(t, Some(TILE_EMPTY) | Some(TILE_WINDOW_PASS)) || t.is_some_and(door)
+    };
+    samples(|m, _, seed, w, h| {
+        let mut x_crossings = 0;
+        let mut y_crossings = 0;
         for y in 0..h {
-            assert_eq!(m.get(0, y as i32), Some(TILE_WALL));
-            assert_eq!(m.get(w as i32 - 1, y as i32), Some(TILE_WALL));
+            let west = m.get(0, y as i32);
+            let east = m.get(w as i32 - 1, y as i32);
+            assert_ne!(west, Some(TILE_VOID), "seed={seed} {w}x{h}");
+            assert_eq!(
+                opened(west),
+                opened(east),
+                "unpaired seam opening at row {y} seed={seed} {w}x{h}: {west:?} vs {east:?}"
+            );
+            if opened(west) {
+                assert_eq!(west, east, "seam pair tiles differ at row {y} seed={seed}");
+                x_crossings += 1;
+            }
         }
+        for x in 0..w {
+            let north = m.get(x as i32, 0);
+            let south = m.get(x as i32, h as i32 - 1);
+            assert_eq!(
+                opened(north),
+                opened(south),
+                "unpaired seam opening at col {x} seed={seed} {w}x{h}: {north:?} vs {south:?}"
+            );
+            if opened(north) {
+                assert_eq!(
+                    north, south,
+                    "seam pair tiles differ at col {x} seed={seed}"
+                );
+                y_crossings += 1;
+            }
+        }
+        assert!(x_crossings >= 1, "no X crossing seed={seed} {w}x{h}");
+        assert!(y_crossings >= 1, "no Y crossing seed={seed} {w}x{h}");
     });
 }
 #[test]
@@ -687,6 +728,7 @@ fn doors_close_at_distance_three_while_windows_remain_open() {
             map: m,
             sprites: vec![],
             floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            torus: false,
             shafts: vec![],
         }],
         current_floor: 0,
@@ -928,6 +970,7 @@ fn modern_mode_vertical_crossing_switches_at_the_centre_boundary() {
                     map: lower,
                     sprites: vec![],
                     floor_kinds: kinds(),
+                    torus: false,
                     shafts: vec![maze::ShaftOnFloor {
                         shaft,
                         end: maze::StairEnd::Lower,
@@ -938,6 +981,7 @@ fn modern_mode_vertical_crossing_switches_at_the_centre_boundary() {
                     map: upper,
                     sprites: vec![],
                     floor_kinds: kinds(),
+                    torus: false,
                     shafts: vec![maze::ShaftOnFloor {
                         shaft,
                         end: maze::StairEnd::Upper,
@@ -1358,13 +1402,19 @@ fn biscuit_totals_taper_with_world_size() {
     // The spins=1 row has no guideline in the issue: the single-floor
     // world has only 17 empty cells, so it exercises the
     // MIN_BISCUITS_PER_FLOOR clamp rather than the formula.
+    // The exact totals were re-measured for Issue #44: on the three
+    // largest tiers they rise by +1/+1/+2 — seam openings add a
+    // handful of EMPTY cells there, and the rng stream shifts (the
+    // decoration scans now cover the ring lines), moving placement
+    // and later floors' layouts. The smaller tiers' totals coincide
+    // with the old ones; their maps are not bit-identical.
     let tiers: [(u32, usize, usize); 6] = [
         (1, 5, 5),
         (3, 85, 74),
         (5, 200, 189),
-        (8, 600, 622),
-        (11, 1600, 1687),
-        (16, 3700, 4027),
+        (8, 600, 623),
+        (11, 1600, 1688),
+        (16, 3700, 4029),
     ];
     let mut densities: Vec<f64> = Vec::new();
     for (spins, guideline, exact) in tiers {
@@ -1431,6 +1481,7 @@ fn biscuit_pickup_reveal_cadence_and_hunger_restore() {
             map: m,
             sprites,
             floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            torus: false,
             shafts: vec![],
         }],
         current_floor: 0,
@@ -1494,6 +1545,7 @@ fn biscuit_flash_never_shortens_m_key_minimap() {
             map: m,
             sprites,
             floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            torus: false,
             shafts: vec![],
         }],
         current_floor: 0,
@@ -1543,5 +1595,229 @@ fn biscuit_reveal_duty_cycle_stays_below_ceiling() {
     assert!(
         expected_duty < 0.25,
         "expected revealed share of walking time is {expected_duty:.2}"
+    );
+}
+
+#[test]
+fn resolve_move_wraps_on_torus_floors() {
+    // Issue #44: a classic grid step off one edge of a torus floor
+    // lands on the opposite edge cell; a wall there still blocks, and
+    // a non-torus floor keeps the old hard edge.
+    let mut m = NobiscuitMap::new(9, 7);
+    for y in 0..7 {
+        for x in 0..9 {
+            m.set(x, y, TILE_EMPTY);
+        }
+    }
+    let kinds = || std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 9 * 7]);
+    let world = game::World {
+        floors: vec![game::Floor {
+            map: m,
+            sprites: vec![],
+            floor_kinds: kinds(),
+            shafts: vec![],
+            torus: true,
+        }],
+        current_floor: 0,
+    };
+    assert_eq!(world.resolve_move(8, 3, 1, 0), Some((0, 0, 3)), "east wrap");
+    assert_eq!(
+        world.resolve_move(0, 3, -1, 0),
+        Some((0, 8, 3)),
+        "west wrap"
+    );
+    assert_eq!(
+        world.resolve_move(3, 0, 0, -1),
+        Some((0, 3, 6)),
+        "north wrap"
+    );
+    assert_eq!(
+        world.resolve_move(3, 6, 0, 1),
+        Some((0, 3, 0)),
+        "south wrap"
+    );
+
+    // A wall on the far side of the seam blocks the wrapped step.
+    let mut walled = NobiscuitMap::new(9, 7);
+    for y in 0..7 {
+        for x in 0..9 {
+            walled.set(x, y, TILE_EMPTY);
+        }
+    }
+    walled.set(0, 3, TILE_WALL);
+    let world = game::World {
+        floors: vec![game::Floor {
+            map: walled,
+            sprites: vec![],
+            floor_kinds: kinds(),
+            shafts: vec![],
+            torus: true,
+        }],
+        current_floor: 0,
+    };
+    assert_eq!(world.resolve_move(8, 3, 1, 0), None, "wall across the seam");
+
+    // The same open map without the torus flag: edges are hard.
+    let mut m = NobiscuitMap::new(9, 7);
+    for y in 0..7 {
+        for x in 0..9 {
+            m.set(x, y, TILE_EMPTY);
+        }
+    }
+    let world = game::World {
+        floors: vec![game::Floor {
+            map: m,
+            sprites: vec![],
+            floor_kinds: kinds(),
+            shafts: vec![],
+            torus: false,
+        }],
+        current_floor: 0,
+    };
+    assert_eq!(world.resolve_move(8, 3, 1, 0), None);
+    assert_eq!(world.resolve_move(0, 3, -1, 0), None);
+    assert_eq!(world.resolve_move(3, 0, 0, -1), None);
+}
+
+#[test]
+fn generated_worlds_wrap_and_stay_connected_on_the_torus() {
+    // Issue #44: in a generated world every floor except the goal
+    // floor is flagged torus, the goal floor is not, and an
+    // independent wrap-aware flood fill (not the generator's own)
+    // reaches every passable cell of each torus floor.
+    let passable = |t: u8| {
+        t == TILE_EMPTY
+            || t == TILE_GOAL
+            || t == TILE_STAIRS_UP
+            || t == TILE_STAIRS_DOWN
+            || opening(t)
+    };
+    for seed in [0u64, 1, 42] {
+        for spins in [3u32, 5, 8] {
+            let p = game::maze_params_from_spins(spins);
+            let world = game::World::new(
+                p.num_floors,
+                p.width,
+                p.height,
+                &mut StdRng::seed_from_u64(seed),
+            );
+            let (w, h) = (p.width, p.height);
+            for (i, f) in world.floors.iter().enumerate() {
+                assert_eq!(
+                    f.torus,
+                    i + 1 < world.floors.len(),
+                    "floor {i} torus flag seed={seed} spins={spins}"
+                );
+                if !f.torus {
+                    continue;
+                }
+                // Wrap-aware flood fill from the spawn cell.
+                let mut seen = vec![false; w * h];
+                let mut q = VecDeque::from([(1usize, 1usize)]);
+                seen[w + 1] = true;
+                while let Some((x, y)) = q.pop_front() {
+                    for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                        let nx = (x as i32 + dx).rem_euclid(w as i32) as usize;
+                        let ny = (y as i32 + dy).rem_euclid(h as i32) as usize;
+                        if !seen[ny * w + nx] && passable(f.map.get(nx as i32, ny as i32).unwrap())
+                        {
+                            seen[ny * w + nx] = true;
+                            q.push_back((nx, ny));
+                        }
+                    }
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let t = f.map.get(x as i32, y as i32).unwrap();
+                        assert!(
+                            !passable(t) || seen[y * w + x],
+                            "unreached passable cell ({x},{y}) tile={t} floor={i} seed={seed} spins={spins}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn minimap_marker_wraps_to_the_opposite_edge() {
+    // Issue #44: with wrapping on, a player position one map width
+    // past the east edge renders exactly like the position at the
+    // west edge — the marker reappears on the opposite side.
+    let mut m = NobiscuitMap::new(9, 7);
+    for y in 0..7 {
+        for x in 0..9 {
+            m.set(x, y, TILE_EMPTY);
+        }
+    }
+    let render = |px: f64| {
+        let mut fb = Framebuffer::new(60, 30);
+        minimap::render_minimap(&mut fb, &m, px, 3.5, 0.0, &[], true, true);
+        fb
+    };
+    let at_west = render(0.5);
+    let past_east = render(9.5);
+    for y in 0..30 {
+        for x in 0..60 {
+            let a = at_west.get_pixel(x, y);
+            let b = past_east.get_pixel(x, y);
+            assert_eq!(
+                (a.r, a.g, a.b),
+                (b.r, b.g, b.b),
+                "minimap differs at pixel ({x},{y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn modern_free_movement_wraps_across_the_seam() {
+    // Issue #44: modern free movement crosses the seam through the
+    // wrapped collision view, and the position canonicalises to the
+    // opposite edge (the player loop in main.rs sets wrap_dims from
+    // the world each frame; advance() does the folding).
+    let mut m = NobiscuitMap::new(9, 7);
+    for y in 0..7 {
+        for x in 0..9 {
+            m.set(x, y, TILE_EMPTY);
+        }
+    }
+    let mut world = game::World {
+        floors: vec![game::Floor {
+            map: m,
+            sprites: vec![],
+            floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 9 * 7]),
+            shafts: vec![],
+            torus: true,
+        }],
+        current_floor: 0,
+    };
+    let heights = heights::NobiscuitHeightMap::new(vec![], 9, 7);
+    let mut p = player::Player::new(1.5, 3.5);
+    p.set_mode(player::PlayerMode::Modern);
+    p.wrap_dims = world.torus_dims();
+    p.camera.angle = std::f64::consts::PI; // face west
+    // Walk west across the seam: 1.5 -> 0.5 (inside cell 0) -> wrap.
+    for _ in 0..8 {
+        world.free_move_axis(&mut p, -0.3, 0.0);
+        p.advance(0.016, &heights);
+    }
+    assert!(
+        p.camera.x > 7.0 && p.camera.x < 9.0,
+        "expected the position to wrap to the east edge, got x={}",
+        p.camera.x
+    );
+    assert_eq!(p.grid_pos().0, p.camera.x.floor() as i32);
+    // And back east across the same seam.
+    p.camera.angle = 0.0;
+    for _ in 0..8 {
+        world.free_move_axis(&mut p, 0.3, 0.0);
+        p.advance(0.016, &heights);
+    }
+    assert!(
+        p.camera.x > 0.0 && p.camera.x < 2.0,
+        "expected the position to wrap back to the west edge, got x={}",
+        p.camera.x
     );
 }

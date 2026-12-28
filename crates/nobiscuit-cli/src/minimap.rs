@@ -8,6 +8,7 @@ use crate::tiles::{
 const MINIMAP_SCALE: usize = 2;
 const MINIMAP_ALPHA: f64 = 0.4;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_minimap(
     fb: &mut Framebuffer,
     map: &dyn TileMap,
@@ -16,7 +17,19 @@ pub fn render_minimap(
     player_angle: f64,
     visited: &[Vec<bool>],
     reveal_all: bool,
+    wrap: bool,
 ) {
+    // On a wrapping floor the marker position folds back into the map
+    // (Issue #44): mid-crossing it can sit a fraction past the edge in
+    // the adjacent copy, and it reappears on the opposite side.
+    let (player_x, player_y) = if wrap {
+        (
+            player_x.rem_euclid(map.width() as f64),
+            player_y.rem_euclid(map.height() as f64),
+        )
+    } else {
+        (player_x, player_y)
+    };
     let map_pixel_w = map.width() * MINIMAP_SCALE;
     let map_pixel_h = map.height() * MINIMAP_SCALE;
 
@@ -29,12 +42,14 @@ pub fn render_minimap(
         for mx in 0..map.width() {
             let tile = map.get(mx as i32, my as i32).unwrap_or(TILE_WALL);
 
-            // VOID tiles and outer boundary walls are not drawn on the minimap
+            // VOID tiles are not drawn on the minimap. On a wrapping
+            // floor (Issue #44) there is no outer boundary — the ring
+            // cells are ordinary floor and walls — so they are drawn
+            // like any other cell; on the goal floor the boundary walls
+            // stay hidden as before.
             if tile == TILE_VOID
-                || mx == 0
-                || mx == map.width() - 1
-                || my == 0
-                || my == map.height() - 1
+                || (!wrap
+                    && (mx == 0 || mx == map.width() - 1 || my == 0 || my == map.height() - 1))
             {
                 continue;
             }

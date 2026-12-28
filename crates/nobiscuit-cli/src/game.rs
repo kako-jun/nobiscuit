@@ -110,6 +110,10 @@ pub struct Floor {
     pub sprites: Vec<Sprite>,
     pub floor_kinds: Rc<Vec<FloorKind>>,
     pub shafts: Vec<ShaftOnFloor>,
+    /// True when this floor wraps around on both axes (Issue #44):
+    /// every generated floor except the goal floor, whose fixed
+    /// template sits in VOID and keeps hard edges.
+    pub torus: bool,
 }
 
 /// Multiple floors connected by stairs
@@ -152,6 +156,9 @@ impl World {
                         sprites,
                         floor_kinds: Rc::new(floor_kinds),
                         shafts,
+                        // The last floor is the goal template: it does
+                        // not wrap (Issue #44 exemption).
+                        torus: i + 1 < num_floors,
                     });
                 }
                 floors
@@ -217,8 +224,26 @@ impl World {
     }
 
     /// Height map of the given floor (its staircases as slopes).
+    /// Only torus floors get wrapping dimensions (Issue #44): the goal
+    /// floor's height map keeps the old unwrapped behaviour, like its
+    /// textures and minimap.
     pub fn height_map(&self, floor: usize) -> NobiscuitHeightMap {
-        NobiscuitHeightMap::new(self.floors[floor].shafts.clone())
+        let f = &self.floors[floor];
+        let (w, h) = if f.torus {
+            (f.map.width(), f.map.height())
+        } else {
+            (0, 0)
+        };
+        NobiscuitHeightMap::new(f.shafts.clone(), w, h)
+    }
+
+    /// (width, height) of the current floor when it wraps around
+    /// (Issue #44), None on the goal floor. The main loop hands this to
+    /// the player so free movement canonicalises across the seam.
+    pub fn torus_dims(&self) -> Option<(i32, i32)> {
+        let f = &self.floors[self.current_floor];
+        f.torus
+            .then(|| (f.map.width() as i32, f.map.height() as i32))
     }
 
     pub fn current_height_map(&self) -> NobiscuitHeightMap {
@@ -246,7 +271,25 @@ impl World {
     /// the upper). A generator change that breaks those invariants could
     /// turn this into a leak, so keep them in mind when touching maze.rs.
     pub fn resolve_move(&self, x: i32, y: i32, dx: i32, dy: i32) -> Option<(usize, i32, i32)> {
-        let (tx, ty) = (x + dx, y + dy);
+        // On a torus floor (Issue #44) the source and target wrap modulo
+        // the map size, so stepping off one edge lands on the opposite
+        // edge cell. Staircase shafts never touch the seam, so the
+        // crossing rule below is unaffected by wrapping.
+        let wrap = self.floors[self.current_floor].torus;
+        let (mw, mh) = (
+            self.current_map().width() as i32,
+            self.current_map().height() as i32,
+        );
+        let (x, y) = if wrap {
+            (x.rem_euclid(mw), y.rem_euclid(mh))
+        } else {
+            (x, y)
+        };
+        let (tx, ty) = if wrap {
+            ((x + dx).rem_euclid(mw), (y + dy).rem_euclid(mh))
+        } else {
+            (x + dx, y + dy)
+        };
         if !self.current_map().is_solid(tx, ty) {
             return Some((self.current_floor, tx, ty));
         }
@@ -289,7 +332,18 @@ impl World {
             dx == 0.0 || dy == 0.0,
             "free_move_axis moves along one axis"
         );
-        if player.free_move_axis(dx, dy, self.current_map()) {
+        // On a torus floor (Issue #44) collision sees through the seam
+        // via the wrapped view; the player canonicalises its position
+        // modulo the map size every frame, so the destination after a
+        // crossing is an ordinary in-bounds cell.
+        let wrap_view;
+        let collision_map: &dyn TileMap = if self.floors[self.current_floor].torus {
+            wrap_view = crate::nobiscuit_map::WrapView::new(self.current_map());
+            &wrap_view
+        } else {
+            self.current_map()
+        };
+        if player.free_move_axis(dx, dy, collision_map) {
             return true;
         }
         let (gx, gy) = player.grid_pos();
@@ -342,6 +396,13 @@ impl World {
         }
         false
     }
+}
+
+/// Shortest distance between two cell coordinates along a wrapping
+/// axis of length `n` (Issue #44).
+fn torus_cell_delta(a: i32, b: i32, n: i32) -> u32 {
+    let d = (a - b).abs();
+    d.min(n - d).max(0) as u32
 }
 
 /// Place biscuits and the goal sprite on a floor
@@ -543,7 +604,9 @@ impl GameState {
             .collect();
     }
 
-    /// Mark tiles around the player position as visited (±1 range)
+    /// Mark tiles around the player position as visited (±1 range).
+    /// On a torus floor the neighbourhood wraps across the seam
+    /// (Issue #44); otherwise it is clipped at the map edge.
     pub fn update_visited(
         &mut self,
         floor: usize,
@@ -551,6 +614,7 @@ impl GameState {
         py: usize,
         map_w: usize,
         map_h: usize,
+        wrap: bool,
     ) {
         if floor >= self.visited.len() {
             return;
@@ -558,10 +622,16 @@ impl GameState {
         let visited_floor = &mut self.visited[floor];
         for dy in 0..=2_usize {
             for dx in 0..=2_usize {
-                let vx = (px + dx).saturating_sub(1);
-                let vy = (py + dy).saturating_sub(1);
-                if vx < map_w && vy < map_h {
+                if wrap {
+                    let vx = (px + dx + map_w - 1) % map_w;
+                    let vy = (py + dy + map_h - 1) % map_h;
                     visited_floor[vy][vx] = true;
+                } else {
+                    let vx = (px + dx).saturating_sub(1);
+                    let vy = (py + dy).saturating_sub(1);
+                    if vx < map_w && vy < map_h {
+                        visited_floor[vy][vx] = true;
+                    }
                 }
             }
         }
@@ -618,6 +688,30 @@ impl GameState {
             }
         }
 
+        // On a torus floor (Issue #44) the player position is
+        // canonicalised and neighbour/distance checks wrap, so doors
+        // open across the seam and biscuits just across it are in
+        // reach. On the goal floor everything behaves as before.
+        let torus = world.torus_dims();
+        let (player_x, player_y) = match torus {
+            Some((mw, mh)) => (
+                player_x.rem_euclid(mw as f64),
+                player_y.rem_euclid(mh as f64),
+            ),
+            None => (player_x, player_y),
+        };
+        let sprite_axis_delta = |a: f64, b: f64, n: Option<i32>| -> f64 {
+            let d = a - b;
+            match n {
+                Some(n) => {
+                    let n = n as f64;
+                    let d = d.rem_euclid(n);
+                    if d > n / 2.0 { d - n } else { d }
+                }
+                None => d,
+            }
+        };
+
         // Auto-open doors adjacent to player (on the player's floor)
         let px_i = player_x as usize;
         let py_i = player_y as usize;
@@ -629,8 +723,13 @@ impl GameState {
             TILE_DOOR_GENKAN,
         ];
         for &(dx, dy) in &[(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
-            let nx = px_i as i32 + dx;
-            let ny = py_i as i32 + dy;
+            let (nx, ny) = match torus {
+                Some((mw, mh)) => (
+                    (px_i as i32 + dx).rem_euclid(mw),
+                    (py_i as i32 + dy).rem_euclid(mh),
+                ),
+                None => (px_i as i32 + dx, py_i as i32 + dy),
+            };
             if let Some(tile) = world.current_map().get(nx, ny) {
                 if door_tiles.contains(&tile) {
                     let pos = (nx as usize, ny as usize);
@@ -647,10 +746,20 @@ impl GameState {
             .open_doors
             .keys()
             .filter(|&&(df, dx, dy)| {
-                df == floor
-                    && (dx as i32 - px_i as i32).unsigned_abs()
-                        + (dy as i32 - py_i as i32).unsigned_abs()
-                        >= 3
+                if df != floor {
+                    return false;
+                }
+                let (ddx, ddy) = match torus {
+                    Some((mw, mh)) => (
+                        torus_cell_delta(dx as i32, px_i as i32, mw),
+                        torus_cell_delta(dy as i32, py_i as i32, mh),
+                    ),
+                    None => (
+                        (dx as i32 - px_i as i32).unsigned_abs(),
+                        (dy as i32 - py_i as i32).unsigned_abs(),
+                    ),
+                };
+                ddx + ddy >= 3
             })
             .copied()
             .collect();
@@ -670,8 +779,8 @@ impl GameState {
         let mut i = 0;
         while i < sprites.len() {
             let s = &sprites[i];
-            let dx = s.x - player_x;
-            let dy = s.y - player_y;
+            let dx = sprite_axis_delta(s.x, player_x, torus.map(|t| t.0));
+            let dy = sprite_axis_delta(s.y, player_y, torus.map(|t| t.1));
             let dist = (dx * dx + dy * dy).sqrt();
 
             if dist < pickup_dist && s.sprite_type == SPRITE_BISCUIT {

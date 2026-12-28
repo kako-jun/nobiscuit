@@ -25,6 +25,10 @@ Inspired by Doraemon's "Home Maze" episode — wander through an endless house, 
 - Real staircases: a landing-steps-landing run reserved at the same (x, y) on both
   floors of a boundary, with sloped floors via a HeightMap — you walk up and down,
   turning back mid-flight works, and the goal floor is generated around its stairwell
+- Wrap-around (torus) floors: the left/right and top/bottom edges connect, so the
+  house has no perimeter to navigate by — seam crossings are ordinary paired doors,
+  windows or open interiors, and the view, sprites and minimap all continue across
+  the seam (the fixed goal floor is exempt)
 - Biscuit sprites with hunger system
 - Semi-transparent minimap overlay
 - Floor indicator HUD

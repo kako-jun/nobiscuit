@@ -9,7 +9,7 @@ use crate::tiles::{
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const PLAYER_START: (usize, usize) = (1, 1);
 const DIRS4: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
@@ -347,6 +347,30 @@ struct Connection {
     a: usize,
     b: usize,
     candidates: Vec<(usize, usize)>,
+    /// Seam crossings (Issue #44): paired openings on the two border
+    /// ring lines, which are adjacent on the torus.
+    seam: Vec<SeamOpening>,
+}
+
+/// Which map axis a seam opening crosses (Issue #44).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SeamAxis {
+    /// East-west crossing: cells (width - 1, y) and (0, y).
+    X,
+    /// North-south crossing: cells (x, height - 1) and (x, 0).
+    Y,
+}
+
+/// A paired opening across the map seam (Issue #44). Generated floors
+/// are a torus: the west ring column touches the east ring column and
+/// the north ring row touches the south ring row, so a crossing writes
+/// BOTH ring cells together — a door on each side (door<->door), a
+/// window on each side, or open interior when both sides are the same
+/// region — and a door never faces a wall or VOID across the seam.
+#[derive(Clone, Copy, Debug)]
+struct SeamOpening {
+    cells: [(usize, usize); 2],
+    axis: SeamAxis,
 }
 
 fn root(parent: &mut [usize], mut n: usize) -> usize {
@@ -447,10 +471,76 @@ fn connect_regions(
             }
         }
     }
-    let mut edges: Vec<_> = pairs
+    // Seam pairs (Issue #44): the two border ring lines are adjacent on
+    // the torus — column width-1 touches column 0, row height-1 touches
+    // row 0. A crossing joins the region touching one edge with the
+    // region touching the opposite edge in the same row/column, through
+    // a paired opening written on both ring cells. The jamb rule
+    // mirrors the interior one: the diagonal cells beside the opening
+    // on each side must belong to the same region or be wall. A pair
+    // whose two sides are the same region is kept (a == b): opening it
+    // makes that region continuous with itself across the seam.
+    let mut seam_pairs: BTreeMap<(usize, usize), Vec<SeamOpening>> = BTreeMap::new();
+    let diag_ok = |owner_v: usize, region: usize| owner_v == region || owner_v == usize::MAX;
+    for y in 1..height - 1 {
+        let a = owner[y * width + (width - 2)];
+        let b = owner[y * width + 1];
+        if a == usize::MAX || b == usize::MAX {
+            continue;
+        }
+        if !diag_ok(owner[(y - 1) * width + (width - 2)], a)
+            || !diag_ok(owner[(y + 1) * width + (width - 2)], a)
+            || !diag_ok(owner[(y - 1) * width + 1], b)
+            || !diag_ok(owner[(y + 1) * width + 1], b)
+        {
+            continue;
+        }
+        seam_pairs
+            .entry((a.min(b), a.max(b)))
+            .or_default()
+            .push(SeamOpening {
+                cells: [(width - 1, y), (0, y)],
+                axis: SeamAxis::X,
+            });
+    }
+    for x in 1..width - 1 {
+        let a = owner[(height - 2) * width + x];
+        let b = owner[width + x];
+        if a == usize::MAX || b == usize::MAX {
+            continue;
+        }
+        if !diag_ok(owner[(height - 2) * width + (x - 1)], a)
+            || !diag_ok(owner[(height - 2) * width + (x + 1)], a)
+            || !diag_ok(owner[width + (x - 1)], b)
+            || !diag_ok(owner[width + (x + 1)], b)
+        {
+            continue;
+        }
+        seam_pairs
+            .entry((a.min(b), a.max(b)))
+            .or_default()
+            .push(SeamOpening {
+                cells: [(x, height - 1), (x, 0)],
+                axis: SeamAxis::Y,
+            });
+    }
+    let mut edges: Vec<Connection> = pairs
         .into_iter()
-        .map(|((a, b), candidates)| Connection { a, b, candidates })
+        .map(|((a, b), candidates)| Connection {
+            a,
+            b,
+            candidates,
+            seam: seam_pairs.remove(&(a, b)).unwrap_or_default(),
+        })
         .collect();
+    for ((a, b), seam) in seam_pairs {
+        edges.push(Connection {
+            a,
+            b,
+            candidates: Vec::new(),
+            seam,
+        });
+    }
     edges.shuffle(rng);
     // Corridor regions are the ids from `corridor_id` upward (Issue #33:
     // a floor may hold several corridor segments).
@@ -477,7 +567,14 @@ fn connect_regions(
     let mut order: Vec<usize> = (0..edges.len()).collect();
     order.sort_by_key(|&i| {
         let e = &edges[i];
-        if is_cc(e) {
+        if e.candidates.is_empty() && !e.seam.is_empty() {
+            // Seam-only pairs go last (Issue #44): the interior wall
+            // graph already connects every region, so the tree never
+            // makes a region depend on a seam crossing — crossings are
+            // extra routes (loops / forced guarantees below), and the
+            // flat projection of the floor stays connected too.
+            3
+        } else if is_cc(e) {
             0 // corridor network first: segments join before rooms hang off them
         } else if is_corridor(e.a) || is_corridor(e.b) {
             1
@@ -516,15 +613,23 @@ fn connect_regions(
             selected[i] = true;
             // A corridor<->corridor junction is an open passage, never a
             // window (Issue #33), so cc edges are excluded here.
-            is_window[i] =
-                !is_cc(e) && window_allowed(rooms, corridor_id, e.a, e.b) && rng.gen_bool(0.5);
+            // A same-region seam edge (a == b, Issue #44) always opens
+            // as plain interior, never as a window, so it must not be
+            // flagged as one — the guarantees below count flags.
+            is_window[i] = e.a != e.b
+                && !is_cc(e)
+                && window_allowed(rooms, corridor_id, e.a, e.b)
+                && rng.gen_bool(0.5);
             degree[e.a] += 1;
             degree[e.b] += 1;
             loops += 1;
         }
     }
 
-    let is_room_pair = |e: &Connection| e.a < rooms.len() && e.b < rooms.len();
+    // A same-region seam edge (a == b, Issue #44) is not a room PAIR:
+    // its opening is plain interior, so it can neither satisfy nor
+    // fulfil the room-to-room door guarantee below.
+    let is_room_pair = |e: &Connection| e.a != e.b && e.a < rooms.len() && e.b < rooms.len();
     // Keep at least one direct room-to-room door and, where an eligible
     // pair exists, at least one room-to-room window route.
     let mut forced: Vec<usize> = Vec::new();
@@ -552,7 +657,10 @@ fn connect_regions(
             .iter()
             .enumerate()
             .find(|(i, e)| {
-                !selected[*i] && !is_cc(e) && window_allowed(rooms, corridor_id, e.a, e.b)
+                !selected[*i]
+                    && e.a != e.b
+                    && !is_cc(e)
+                    && window_allowed(rooms, corridor_id, e.a, e.b)
             })
             .map(|(i, _)| i)
         {
@@ -574,6 +682,37 @@ fn connect_regions(
     for &i in &forced {
         phase[i] = 2;
     }
+    // Opening bookkeeping for the pillar repair (Issue #44): every
+    // candidate cell knows its edge, every placed opening knows its
+    // phase, and the two cells of a seam opening know each other, so
+    // the repair can move or remove a seam pair atomically.
+    let mut cell_edge: HashMap<(usize, usize), usize> = HashMap::new();
+    for (i, e) in edges.iter().enumerate() {
+        for &c in &e.candidates {
+            cell_edge.entry(c).or_insert(i);
+        }
+        for s in &e.seam {
+            for &c in &s.cells {
+                cell_edge.entry(c).or_insert(i);
+            }
+        }
+    }
+    // Tile for a seam opening of edge `e`: open interior when both
+    // sides are the same region (the region continues into itself) or
+    // a corridor pair, a window pair for window loop edges, otherwise
+    // the pair's door on both ring cells (door<->door).
+    let seam_tile = |e: &Connection, window: bool| -> TileType {
+        if e.a == e.b || is_cc(e) {
+            TILE_EMPTY
+        } else if window {
+            TILE_WINDOW_PASS
+        } else {
+            door_for(rooms, corridor_id, e.a, e.b)
+        }
+    };
+    let mut partner: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+    let mut opening_phase: HashMap<(usize, usize), u8> = HashMap::new();
+    let mut seam_axes: HashSet<SeamAxis> = HashSet::new();
     let mut junction_groups: Vec<Vec<(usize, usize)>> = Vec::new();
     for (i, e) in edges.iter().enumerate() {
         if !selected[i] {
@@ -586,6 +725,10 @@ fn connect_regions(
             junction_groups.push(place_junction(map, e));
             continue;
         }
+        // Interior openings are preferred whenever the pair shares an
+        // interior wall (Issue #44): a seam opening is an extra route,
+        // never a region's only lifeline, so the flat projection of
+        // the floor stays connected as well as the torus itself.
         let safe: Vec<(usize, usize)> = e
             .candidates
             .iter()
@@ -597,19 +740,95 @@ fn connect_regions(
         } else {
             &safe
         };
-        let &(x, y) = pool.choose(rng).expect("connection has an opening");
-        map.set(
-            x,
-            y,
-            if is_window[i] {
-                TILE_WINDOW_PASS
-            } else {
-                door_for(rooms, corridor_id, e.a, e.b)
-            },
-        );
+        if let Some(&(x, y)) = pool.choose(rng) {
+            map.set(
+                x,
+                y,
+                if is_window[i] {
+                    TILE_WINDOW_PASS
+                } else {
+                    door_for(rooms, corridor_id, e.a, e.b)
+                },
+            );
+            opening_phase.insert((x, y), phase[i]);
+        } else if let Some(s) = e
+            .seam
+            .iter()
+            .find(|s| !would_isolate_pillar_pair(map, &s.cells))
+            .or_else(|| e.seam.first())
+        {
+            let s = *s;
+            place_seam_opening(
+                map,
+                &s,
+                seam_tile(e, is_window[i]),
+                phase[i],
+                &mut partner,
+                &mut opening_phase,
+                &mut seam_axes,
+            );
+        }
     }
-    repair_pillars(map, &edges, &phase);
+    // Seam guarantees (Issue #44): each axis needs at least one real
+    // crossing, or the wrap is theoretical only and the player could
+    // never actually leave through that edge. Place a door pair (open
+    // interior for a same-region pair) on the first edge offering a
+    // seam candidate of that axis whose cells are both still wall.
+    for axis in [SeamAxis::X, SeamAxis::Y] {
+        if seam_axes.contains(&axis) {
+            continue;
+        }
+        let both_wall = |s: &SeamOpening, map: &NobiscuitMap| {
+            s.axis == axis
+                && s.cells
+                    .iter()
+                    .all(|&c| map.get(c.0 as i32, c.1 as i32) == Some(TILE_WALL))
+        };
+        let found = edges.iter().enumerate().find_map(|(i, e)| {
+            e.seam
+                .iter()
+                .find(|s| both_wall(s, map) && !would_isolate_pillar_pair(map, &s.cells))
+                .or_else(|| e.seam.iter().find(|s| both_wall(s, map)))
+                .map(|s| (i, *s))
+        });
+        if let Some((i, s)) = found {
+            let tile = seam_tile(&edges[i], false);
+            place_seam_opening(
+                map,
+                &s,
+                tile,
+                2,
+                &mut partner,
+                &mut opening_phase,
+                &mut seam_axes,
+            );
+        }
+    }
+    repair_pillars(map, &edges, &mut opening_phase, &mut partner, &cell_edge);
     repair_junction_pillars(map, &mut junction_groups);
+}
+
+/// Write one seam opening (Issue #44): both ring cells get the same
+/// tile, and the pairing is recorded for the pillar repair, which must
+/// always move or remove the two cells together.
+#[allow(clippy::too_many_arguments)]
+fn place_seam_opening(
+    map: &mut NobiscuitMap,
+    opening: &SeamOpening,
+    tile: TileType,
+    phase: u8,
+    partner: &mut HashMap<(usize, usize), (usize, usize)>,
+    opening_phase: &mut HashMap<(usize, usize), u8>,
+    seam_axes: &mut HashSet<SeamAxis>,
+) {
+    let [c0, c1] = opening.cells;
+    map.set(c0.0, c0.1, tile);
+    map.set(c1.0, c1.1, tile);
+    partner.insert(c0, c1);
+    partner.insert(c1, c0);
+    opening_phase.insert(c0, phase);
+    opening_phase.insert(c1, phase);
+    seam_axes.insert(opening.axis);
 }
 
 /// Open a corridor<->corridor junction (Issue #33): remove the shared
@@ -708,27 +927,68 @@ fn is_static_solid(map: &NobiscuitMap, x: i32, y: i32) -> bool {
     )
 }
 
+/// Wrap a coordinate onto the torus (Issue #44): generated floors have
+/// no border, so neighbour lookups cross the seam.
+fn wrap_coord(v: i32, n: usize) -> usize {
+    v.rem_euclid(n as i32) as usize
+}
+
 /// True when the wall cell at (x, y) has no static-solid neighbour, i.e.
 /// it would stand alone as a pillar once the doors around it open.
+/// Neighbours are taken on the torus (Issue #44), so ring cells beside
+/// the seam are judged by the same rule as interior cells.
 fn is_pillar_at(map: &NobiscuitMap, x: usize, y: usize) -> bool {
+    let (w, h) = (map.width(), map.height());
     is_static_solid(map, x as i32, y as i32)
-        && !DIRS4
-            .iter()
-            .any(|&(dx, dy)| is_static_solid(map, x as i32 + dx, y as i32 + dy))
+        && !DIRS4.iter().any(|&(dx, dy)| {
+            is_static_solid(
+                map,
+                wrap_coord(x as i32 + dx, w) as i32,
+                wrap_coord(y as i32 + dy, h) as i32,
+            )
+        })
 }
 
 /// Would placing an opening at (x, y) strand one of its wall neighbours
 /// as a pillar? (This can happen at wall crossings when several pairs
-/// open beside the same post, in any placement order.)
+/// open beside the same post, in any placement order.) Neighbours are
+/// taken on the torus (Issue #44).
 fn would_isolate_pillar(map: &NobiscuitMap, x: usize, y: usize) -> bool {
+    let (w, h) = (map.width(), map.height());
     DIRS4.iter().any(|&(dx, dy)| {
-        let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-        if map.get(nx, ny) != Some(TILE_WALL) {
+        let (nx, ny) = (wrap_coord(x as i32 + dx, w), wrap_coord(y as i32 + dy, h));
+        if map.get(nx as i32, ny as i32) != Some(TILE_WALL) {
             return false;
         }
         !DIRS4.iter().any(|&(ddx, ddy)| {
-            let (mx, my) = (nx + ddx, ny + ddy);
-            (mx, my) != (x as i32, y as i32) && is_static_solid(map, mx, my)
+            let (mx, my) = (
+                wrap_coord(nx as i32 + ddx, w),
+                wrap_coord(ny as i32 + ddy, h),
+            );
+            (mx, my) != (x, y) && is_static_solid(map, mx as i32, my as i32)
+        })
+    })
+}
+
+/// Would placing BOTH cells of a seam opening strand one of their wall
+/// neighbours as a pillar (Issue #44)? The two cells are torus-adjacent
+/// to each other, so neither counts as the other's support, and a wall
+/// neighbour keeps its support only from cells outside the pair.
+fn would_isolate_pillar_pair(map: &NobiscuitMap, cells: &[(usize, usize); 2]) -> bool {
+    let (w, h) = (map.width(), map.height());
+    cells.iter().any(|&(cx, cy)| {
+        DIRS4.iter().any(|&(dx, dy)| {
+            let n = (wrap_coord(cx as i32 + dx, w), wrap_coord(cy as i32 + dy, h));
+            if cells.contains(&n) || map.get(n.0 as i32, n.1 as i32) != Some(TILE_WALL) {
+                return false;
+            }
+            !DIRS4.iter().any(|&(ddx, ddy)| {
+                let m = (
+                    wrap_coord(n.0 as i32 + ddx, w),
+                    wrap_coord(n.1 as i32 + ddy, h),
+                );
+                !cells.contains(&m) && is_static_solid(map, m.0 as i32, m.1 as i32)
+            })
         })
     })
 }
@@ -746,66 +1006,169 @@ fn is_opening_tile(tile: Option<TileType>) -> bool {
     )
 }
 
+/// The cells of the opening that contains `c`: both cells of a seam
+/// pair, or just `c` itself for an interior opening (Issue #44).
+fn opening_cells(
+    partner: &HashMap<(usize, usize), (usize, usize)>,
+    c: (usize, usize),
+) -> Vec<(usize, usize)> {
+    match partner.get(&c) {
+        Some(&p) => vec![c, p],
+        None => vec![c],
+    }
+}
+
 /// Post-placement guarantee: no wall cell is left as an isolated pillar.
 /// Loop openings beside a pillar are removed (loops are redundant by
 /// construction); tree/forced openings are relocated to another candidate
 /// of the same region pair. Connectivity is never reduced: tree edges are
-/// only ever moved, and loop edges are never load-bearing.
-fn repair_pillars(map: &mut NobiscuitMap, edges: &[Connection], phase: &[u8]) {
+/// only ever moved, and loop edges are never load-bearing. Seam openings
+/// are handled atomically — the two ring cells of a pair are removed or
+/// relocated together, so a door never ends up facing a wall across the
+/// seam (Issue #44). The pillar scan itself is torus-aware and covers
+/// the ring lines as well as the interior.
+#[allow(clippy::too_many_arguments)]
+fn repair_pillars(
+    map: &mut NobiscuitMap,
+    edges: &[Connection],
+    opening_phase: &mut HashMap<(usize, usize), u8>,
+    partner: &mut HashMap<(usize, usize), (usize, usize)>,
+    cell_edge: &HashMap<(usize, usize), usize>,
+) {
     let width = map.width();
     let height = map.height();
-    // Record which opening cells belong to loop edges (removable).
-    let mut loop_cells: Vec<(usize, usize)> = Vec::new();
-    for y in 1..height - 1 {
-        for x in 1..width - 1 {
-            if !is_opening_tile(map.get(x as i32, y as i32)) {
-                continue;
-            }
-            if let Some(i) = edges.iter().position(|e| e.candidates.contains(&(x, y))) {
-                if phase[i] == 1 {
-                    loop_cells.push((x, y));
+    // Opening cells belonging to loop edges (removable).
+    let mut loop_cells: Vec<(usize, usize)> = opening_phase
+        .iter()
+        .filter(|(_, p)| **p == 1)
+        .map(|(&c, _)| c)
+        .collect();
+    // Seam crossings per axis (Issue #44): the repair must never take
+    // an axis's last crossing — loop removal below skips a pair that
+    // is its axis's sole crossing, and relocation keeps a pair on its
+    // own axis, so the per-axis guarantee placed before the repair
+    // still holds after it.
+    let pair_axis = |partner: &HashMap<(usize, usize), (usize, usize)>, c: (usize, usize)| {
+        partner
+            .get(&c)
+            .map(|&p| if c.1 == p.1 { SeamAxis::X } else { SeamAxis::Y })
+    };
+    let mut seam_axis_count: HashMap<SeamAxis, usize> = HashMap::new();
+    {
+        let mut counted: HashSet<(usize, usize)> = HashSet::new();
+        for &c in partner.keys() {
+            if counted.insert(c.min(partner[&c])) {
+                if let Some(axis) = pair_axis(partner, c) {
+                    *seam_axis_count.entry(axis).or_insert(0) += 1;
                 }
             }
         }
     }
     for _ in 0..128 {
-        let pillar = (1..height - 1)
-            .flat_map(|y| (1..width - 1).map(move |x| (x, y)))
+        let pillar = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
             .find(|&(x, y)| is_pillar_at(map, x, y));
         let Some((px, py)) = pillar else { break };
         let neighbours: Vec<(usize, usize)> = DIRS4
             .iter()
-            .map(|&(dx, dy)| ((px as i32 + dx) as usize, (py as i32 + dy) as usize))
+            .map(|&(dx, dy)| {
+                (
+                    wrap_coord(px as i32 + dx, width),
+                    wrap_coord(py as i32 + dy, height),
+                )
+            })
             .filter(|&(x, y)| is_opening_tile(map.get(x as i32, y as i32)))
             .collect();
-        // 1) Remove an adjacent loop opening.
-        if let Some(&(x, y)) = neighbours.iter().find(|c| loop_cells.contains(c)) {
-            map.set(x, y, TILE_WALL);
-            loop_cells.retain(|&c| c != (x, y));
+        // 1) Remove an adjacent loop opening (both cells of a seam
+        // pair) — unless the pair is its axis's sole seam crossing.
+        if let Some(&(x, y)) = neighbours.iter().find(|c| {
+            loop_cells.contains(c)
+                && !matches!(
+                    pair_axis(partner, **c),
+                    Some(axis) if seam_axis_count.get(&axis).copied().unwrap_or(0) <= 1
+                )
+        }) {
+            let removed_axis = pair_axis(partner, (x, y));
+            for c in opening_cells(partner, (x, y)) {
+                map.set(c.0, c.1, TILE_WALL);
+                loop_cells.retain(|&o| o != c);
+                opening_phase.remove(&c);
+                partner.remove(&c);
+            }
+            if let Some(axis) = removed_axis {
+                *seam_axis_count.entry(axis).or_insert(0) -= 1;
+            }
             continue;
         }
         // 2) Relocate an adjacent tree/forced opening within its pair.
         let mut fixed = false;
         for &(x, y) in &neighbours {
             let tile = map.get(x as i32, y as i32);
-            let Some(ei) = edges.iter().position(|e| e.candidates.contains(&(x, y))) else {
+            let Some(&ei) = cell_edge.get(&(x, y)) else {
                 continue;
             };
-            map.set(x, y, TILE_WALL);
-            let alt = edges[ei].candidates.iter().copied().find(|&c| {
-                c != (x, y)
-                    && map.get(c.0 as i32, c.1 as i32) == Some(TILE_WALL)
-                    && !would_isolate_pillar(map, c.0, c.1)
-            });
-            match alt {
-                Some(c) => {
+            let e = &edges[ei];
+            let cells = opening_cells(partner, (x, y));
+            let phase_i = opening_phase.get(&(x, y)).copied().unwrap_or(0);
+            for &c in &cells {
+                map.set(c.0, c.1, TILE_WALL);
+            }
+            // Relocation stays within the same kind of opening: a seam
+            // pair moving to an interior cell would silently lose that
+            // axis' crossing, and an interior opening moving across the
+            // seam would leave its pair connected only through the wrap
+            // (Issue #44 keeps both properties by construction).
+            if cells.len() == 1 {
+                // Alternative interior candidate of the same pair.
+                let alt = e.candidates.iter().copied().find(|&c| {
+                    !cells.contains(&c)
+                        && map.get(c.0 as i32, c.1 as i32) == Some(TILE_WALL)
+                        && !would_isolate_pillar(map, c.0, c.1)
+                });
+                if let Some(c) = alt {
                     map.set(c.0, c.1, tile.unwrap());
+                    opening_phase.remove(&(x, y));
+                    opening_phase.insert(c, phase_i);
                     fixed = true;
                     break;
                 }
-                None => {
-                    map.set(x, y, tile.unwrap());
+            } else {
+                // Alternative seam opening of the same pair, on the
+                // SAME axis: relocating an X pair onto a Y opening
+                // would silently take the X axis's crossing away.
+                let orig_axis = e
+                    .seam
+                    .iter()
+                    .find(|s| s.cells.contains(&(x, y)))
+                    .map(|s| s.axis);
+                let alt_seam = e.seam.iter().find(|s| {
+                    Some(s.axis) == orig_axis
+                        && !cells.contains(&s.cells[0])
+                        && s.cells
+                            .iter()
+                            .all(|&c| map.get(c.0 as i32, c.1 as i32) == Some(TILE_WALL))
+                        && !would_isolate_pillar_pair(map, &s.cells)
+                });
+                if let Some(s) = alt_seam {
+                    let s = *s;
+                    for &c in &s.cells {
+                        map.set(c.0, c.1, tile.unwrap());
+                    }
+                    for &old in &cells {
+                        opening_phase.remove(&old);
+                        partner.remove(&old);
+                    }
+                    partner.insert(s.cells[0], s.cells[1]);
+                    partner.insert(s.cells[1], s.cells[0]);
+                    opening_phase.insert(s.cells[0], phase_i);
+                    opening_phase.insert(s.cells[1], phase_i);
+                    fixed = true;
+                    break;
                 }
+            }
+            // No alternative: put the opening back where it was.
+            for &c in &cells {
+                map.set(c.0, c.1, tile.unwrap());
             }
         }
         if !fixed {
@@ -855,22 +1218,28 @@ fn decorate_walls(map: &mut NobiscuitMap, owner: &[usize], rng: &mut impl Rng) {
         if horizontal != horiz || horiz == vert {
             return false;
         }
+        // The opening-adjacency check wraps (Issue #44): a wall cell
+        // on the ring is torus-adjacent to the opposite ring line, so
+        // a shoji must not touch a seam opening across the seam either.
         !DIRS4
             .iter()
-            .any(|&(dx, dy)| is_opening((xi + dx) as usize, (yi + dy) as usize))
+            .any(|&(dx, dy)| is_opening(wrap_coord(xi + dx, width), wrap_coord(yi + dy, height)))
     };
 
     let mut placements: Vec<(usize, usize)> = Vec::new();
-    // Horizontal runs (along x, per row).
-    for y in 1..height - 1 {
-        let mut x = 1;
-        while x < width - 1 {
+    // Horizontal runs (along x, per row). The scan covers the ring rows
+    // too (Issue #44): on the torus the seam wall lines are partitions
+    // like any other, and leaving them permanently bare would make the
+    // edge identifiable — the seam must not read as a special feature.
+    for y in 0..height {
+        let mut x = 0;
+        while x < width {
             if !eligible(x, y, true) {
                 x += 1;
                 continue;
             }
             let start = x;
-            while x < width - 1 && eligible(x, y, true) {
+            while x < width && eligible(x, y, true) {
                 x += 1;
             }
             let len = x - start;
@@ -883,16 +1252,16 @@ fn decorate_walls(map: &mut NobiscuitMap, owner: &[usize], rng: &mut impl Rng) {
             }
         }
     }
-    // Vertical runs (along y, per column).
-    for x in 1..width - 1 {
-        let mut y = 1;
-        while y < height - 1 {
+    // Vertical runs (along y, per column), ring columns included.
+    for x in 0..width {
+        let mut y = 0;
+        while y < height {
             if !eligible(x, y, false) {
                 y += 1;
                 continue;
             }
             let start = y;
-            while y < height - 1 && eligible(x, y, false) {
+            while y < height && eligible(x, y, false) {
                 y += 1;
             }
             let len = y - start;
@@ -997,15 +1366,15 @@ fn reachable_cells(map: &NobiscuitMap, width: usize, height: usize) -> Vec<bool>
     }
     while let Some((x, y)) = queue.pop_front() {
         for (dx, dy) in DIRS4 {
-            let nx = x as i32 + dx;
-            let ny = y as i32 + dy;
-            if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
-                continue;
-            }
-            let idx = ny as usize * width + nx as usize;
-            if !visited[idx] && is_passable(map.get(nx, ny)) {
+            // Generated floors are a torus (Issue #44): the flood fill
+            // wraps across the seam. On the goal floor the ring is all
+            // wall/VOID, so wrapping changes nothing there.
+            let nx = wrap_coord(x as i32 + dx, width);
+            let ny = wrap_coord(y as i32 + dy, height);
+            let idx = ny * width + nx;
+            if !visited[idx] && is_passable(map.get(nx as i32, ny as i32)) {
                 visited[idx] = true;
-                queue.push_back((nx as usize, ny as usize));
+                queue.push_back((nx, ny));
             }
         }
     }
@@ -2010,6 +2379,93 @@ mod tests {
                     !(is_corr(n) && is_corr(s)) && !(is_corr(e) && is_corr(w)),
                     "typed opening between corridors at {x},{y}"
                 );
+            }
+        }
+    }
+
+    /// Issue #44 oracle: seam crossings are always paired — whenever
+    /// one ring cell of a seam pair is opened, the other is opened with
+    /// the same tile (door<->door, window<->window, or open interior on
+    /// both sides), so a door never faces a wall or VOID across the
+    /// seam — and every floor has at least one crossing per axis, so
+    /// the wrap is actually walkable, not just theoretical.
+    #[test]
+    fn seam_openings_are_paired_and_cover_both_axes() {
+        // A ring cell counts as opened when it is not a solid wall-like
+        // tile: ring cells are never region interiors, so EMPTY there
+        // can only be a seam opening.
+        let opened = |t: Option<TileType>| {
+            matches!(
+                t,
+                Some(
+                    TILE_EMPTY
+                        | TILE_DOOR_FUSUMA
+                        | TILE_DOOR_KITCHEN
+                        | TILE_DOOR_TOILET
+                        | TILE_DOOR_GENKAN
+                        | TILE_WINDOW_PASS
+                )
+            )
+        };
+        let check = |map: &NobiscuitMap, w: usize, h: usize, seed: u64| {
+            let mut x_crossings = 0;
+            let mut y_crossings = 0;
+            for y in 0..h {
+                let west = map.get(0, y as i32);
+                let east = map.get(w as i32 - 1, y as i32);
+                assert_ne!(west, Some(TILE_VOID), "seed={seed} {w}x{h}");
+                assert_eq!(
+                    opened(west),
+                    opened(east),
+                    "unpaired seam opening at row {y} seed={seed} {w}x{h}: {west:?} vs {east:?}"
+                );
+                if opened(west) {
+                    assert_eq!(
+                        west, east,
+                        "seam pair tiles differ at row {y} seed={seed} {w}x{h}"
+                    );
+                    x_crossings += 1;
+                }
+            }
+            for x in 0..w {
+                let north = map.get(x as i32, 0);
+                let south = map.get(x as i32, h as i32 - 1);
+                assert_eq!(
+                    opened(north),
+                    opened(south),
+                    "unpaired seam opening at col {x} seed={seed} {w}x{h}: {north:?} vs {south:?}"
+                );
+                if opened(north) {
+                    assert_eq!(
+                        north, south,
+                        "seam pair tiles differ at col {x} seed={seed} {w}x{h}"
+                    );
+                    y_crossings += 1;
+                }
+            }
+            assert!(x_crossings >= 1, "no X crossing seed={seed} {w}x{h}");
+            assert!(y_crossings >= 1, "no Y crossing seed={seed} {w}x{h}");
+            assert!(
+                verify_connectivity(map, w, h),
+                "torus connectivity seed={seed} {w}x{h}"
+            );
+        };
+        for seed in 0..60u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            for &(w, h) in &[(15, 13), (25, 19), (31, 25), (61, 45), (121, 91)] {
+                let (map, _) = generate_maze(w, h, &mut rng);
+                check(&map, w, h, seed);
+                let plan = WorldPlan::new(w, h, 3, &mut rng);
+                for floor in 0..2 {
+                    let (map, _, _, _) = generate_planned_floor(
+                        w,
+                        h,
+                        &plan.bands,
+                        &plan.shafts_for_floor(floor),
+                        &mut rng,
+                    );
+                    check(&map, w, h, seed);
+                }
             }
         }
     }

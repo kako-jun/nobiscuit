@@ -7,6 +7,32 @@ All notable changes to nobiscuit are documented in this file. The format is base
 ## [Unreleased]
 
 ### Added
+- Torus floors (#44): generated floors no longer have a perimeter.
+  The left/right and top/bottom edges connect — walk off one edge and
+  you arrive at the opposite edge — so the house has no identifiable
+  outside and no dead border to navigate by. Generation treats the
+  two border ring lines as torus-adjacent: region pairs that touch
+  across the seam get paired openings written on both ring cells with
+  the same tile (door<->door, window<->window, or open interior when
+  both sides are the same region), interior openings are always
+  preferred so no region depends on the seam for connectivity, and at
+  least one crossing per axis is guaranteed. Movement wraps in both
+  Classic steps (`World::resolve_move`) and Modern free movement;
+  rendering draws the floor tiled (a `TorusView` centred on the
+  player), so walls, floor patterns, sprites and window light
+  continue across the seam, and the minimap draws the ring cells and
+  folds the player marker back to the opposite edge. The goal floor
+  is exempt: its fixed template sits in VOID and keeps hard edges.
+  Connectivity is now verified with a wrap-aware flood fill. Seed-42
+  biscuit totals shift slightly on the largest tiers (622 -> 623,
+  1,687 -> 1,688, 4,027 -> 4,029): seam openings add a few empty
+  cells there, and the rng stream itself shifts (the decoration
+  scans now cover the ring lines and draw from it), which also moves
+  item/furniture placement and later floors' layouts. The smaller
+  tiers' totals are unchanged (74 / 189); their maps are not
+  bit-identical either — only the totals coincide.
+
+### Added
 - Player control modes (#12, PR #37 by @xingmangzxy, rebased onto the
   #38/#30/#33 world): press `C` during play to toggle between **Classic**
   (grid steps, 90-degree turns — the default) and **Modern** (continuous
