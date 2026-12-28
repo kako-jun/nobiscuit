@@ -214,7 +214,7 @@ fn window_routes_exist_across_seeds() {
     );
 }
 #[test]
-fn corridor_is_width_two_with_doors_each_side() {
+fn main_corridor_is_width_two_with_network_entrances_each_side() {
     samples(|m, r, seed, w, h| {
         if w.min(h) < 13 || w.max(h) < 15 {
             return;

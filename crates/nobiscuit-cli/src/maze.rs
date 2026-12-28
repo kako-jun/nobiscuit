@@ -637,6 +637,12 @@ fn place_junction(map: &mut NobiscuitMap, e: &Connection) -> Vec<(usize, usize)>
         }
     }
     if opened.is_empty() {
+        // Last resort: if every candidate would isolate a pillar, open
+        // the first one anyway — connectivity outranks the pillar, and
+        // the resulting length-1 group is one repair_junction_pillars
+        // cannot shrink (it must keep one open cell). With the >=4-cell
+        // overlap the generators guarantee, a non-isolating candidate
+        // exists in practice; this path is purely defensive.
         let pick = cands
             .iter()
             .copied()
@@ -657,26 +663,31 @@ fn place_junction(map: &mut NobiscuitMap, e: &Connection) -> Vec<(usize, usize)>
 fn repair_junction_pillars(map: &mut NobiscuitMap, groups: &mut [Vec<(usize, usize)>]) {
     let width = map.width();
     let height = map.height();
+    // Scan ALL pillars per pass: an early pillar that no junction can
+    // fix must not stop the pass from reaching a later junction-adjacent
+    // one. Repeat until a full pass makes no progress.
     for _ in 0..64 {
-        let pillar = (1..height - 1)
+        let mut progressed = false;
+        let pillars: Vec<(usize, usize)> = (1..height - 1)
             .flat_map(|y| (1..width - 1).map(move |x| (x, y)))
-            .find(|&(x, y)| is_pillar_at(map, x, y));
-        let Some((px, py)) = pillar else { break };
-        let mut fixed = false;
-        for group in groups.iter_mut() {
-            if group.len() < 2 {
-                continue;
-            }
-            if let Some(pos) = group.iter().position(|&(x, y)| {
-                (x as i32 - px as i32).abs() + (y as i32 - py as i32).abs() == 1
-            }) {
-                let (x, y) = group.remove(pos);
-                map.set(x, y, TILE_WALL);
-                fixed = true;
-                break;
+            .filter(|&(x, y)| is_pillar_at(map, x, y))
+            .collect();
+        for (px, py) in pillars {
+            for group in groups.iter_mut() {
+                if group.len() < 2 {
+                    continue;
+                }
+                if let Some(pos) = group.iter().position(|&(x, y)| {
+                    (x as i32 - px as i32).abs() + (y as i32 - py as i32).abs() == 1
+                }) {
+                    let (x, y) = group.remove(pos);
+                    map.set(x, y, TILE_WALL);
+                    progressed = true;
+                    break;
+                }
             }
         }
-        if !fixed {
+        if !progressed {
             break;
         }
     }
@@ -1957,9 +1968,13 @@ mod tests {
         count
     }
 
-    /// No door or window tile may join two corridor regions: corridor
-    /// segments connect only through open junctions (Issue #33), and
-    /// doors/windows keep their own type-consistent pairings.
+    /// No door or window tile may sit between corridor space on both
+    /// sides: corridor segments connect only through open junctions
+    /// (Issue #33), and doors/windows keep their own type-consistent
+    /// pairings. Deliberately stricter than `count_junction_cells`:
+    /// there the two sides must be DIFFERENT segments by definition,
+    /// here a typed opening with corridor on both sides is forbidden
+    /// even for the same segment.
     fn assert_no_typed_opening_between_corridors(
         map: &NobiscuitMap,
         rooms: &[Room],
@@ -2051,6 +2066,10 @@ mod tests {
                         with_j += 1;
                     }
                     assert_no_typed_opening_between_corridors(&map, &rooms, &corridors, w, h);
+                    assert!(
+                        verify_connectivity(&map, w, h),
+                        "seed={seed} {w}x{h} floor={floor}"
+                    );
                 }
             }
             assert!(
