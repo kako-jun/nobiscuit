@@ -20,7 +20,8 @@ pub fn render_windows(
     // Mirror termray 0.3's sprite raster bounds and transparent pattern pixels.
     // A bounding-box depth would incorrectly hide frames behind sprite holes.
     for sprite in sprites {
-        let Some(art) = NobiscuitTextures.art(sprite.sprite_type) else {
+        let textures = NobiscuitTextures::default();
+        let Some(art) = textures.art(sprite.sprite_type) else {
             continue;
         };
         let ph = art.pattern.len();

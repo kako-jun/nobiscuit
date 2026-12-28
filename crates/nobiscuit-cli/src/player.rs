@@ -1,6 +1,6 @@
 use termray::{Camera, TileMap};
 
-use crate::input::GameInput;
+use crate::heights::NobiscuitHeightMap;
 
 /// Cardinal direction (90-degree increments)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,9 +55,12 @@ impl Dir {
         }
     }
 
+    /// Nearest cardinal direction to a continuous angle (used when
+    /// snapping back to Classic mode).
     fn nearest(angle: f64) -> Dir {
         let norm = angle.rem_euclid(std::f64::consts::TAU);
-        let quadrant = ((norm + std::f64::consts::FRAC_PI_4) / std::f64::consts::FRAC_PI_2) as u32 % 4;
+        let quadrant =
+            ((norm + std::f64::consts::FRAC_PI_4) / std::f64::consts::FRAC_PI_2) as u32 % 4;
         match quadrant {
             0 => Dir::East,
             1 => Dir::South,
@@ -67,13 +70,14 @@ impl Dir {
     }
 }
 
-/// Control mode for player movement and turning.
+/// Control mode for player movement and turning (Issue #12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlayerMode {
     /// Grid-based movement with 90-degree turns (Wizardry style).
     #[default]
     Classic,
-    /// Free continuous movement with smooth rotation and wall sliding (DOOM / Exit 8 style).
+    /// Free continuous movement with smooth rotation and wall sliding
+    /// (DOOM / Exit 8 style).
     Modern,
 }
 
@@ -106,6 +110,11 @@ const FREE_TURN_SPEED: f64 = 2.2;
 /// Player collision radius in tile units (modern mode).
 const COLLISION_RADIUS: f64 = 0.25;
 
+/// The player: a grid position, a facing, and an eased camera. Movement
+/// decisions (which cell, which floor) belong to `World::resolve_move`;
+/// the player only animates toward a target the world approved, and its
+/// eye height follows the floor height under the camera so walking up a
+/// staircase raises the view smoothly (Issue #30).
 pub struct Player {
     pub camera: Camera,
     /// Grid position (tile coordinates)
@@ -147,7 +156,8 @@ impl Player {
         self.mode = mode;
         self.motion = Motion::Idle;
         if mode == PlayerMode::Classic {
-            // Snap continuous camera coordinates back to tile center and cardinal angle.
+            // Snap continuous camera coordinates back to tile center and
+            // cardinal angle.
             self.grid_x = self.camera.x.floor() as i32;
             self.grid_y = self.camera.y.floor() as i32;
             self.camera.x = self.grid_x as f64 + 0.5;
@@ -157,24 +167,63 @@ impl Player {
         }
     }
 
-    /// Teleport player to a new position (used for floor transitions)
-    pub fn teleport(&mut self, x: f64, y: f64) {
-        self.grid_x = x as i32;
-        self.grid_y = y as i32;
-        self.camera.x = x;
-        self.camera.y = y;
-        self.motion = Motion::Idle;
+    pub fn is_idle(&self) -> bool {
+        matches!(self.motion, Motion::Idle)
     }
 
-    pub fn update(&mut self, input: Option<&GameInput>, map: &dyn TileMap, dt: f64) {
-        match self.mode {
-            PlayerMode::Classic => self.update_classic(input, map, dt),
-            PlayerMode::Modern => self.update_modern(input, map, dt),
+    pub fn grid_pos(&self) -> (i32, i32) {
+        (self.grid_x, self.grid_y)
+    }
+
+    pub fn forward_delta(&self) -> (i32, i32) {
+        (self.facing.dx(), self.facing.dy())
+    }
+
+    pub fn backward_delta(&self) -> (i32, i32) {
+        let reverse = self.facing.turn_left().turn_left();
+        (reverse.dx(), reverse.dy())
+    }
+
+    pub fn start_turn(&mut self, left: bool) {
+        if !self.is_idle() {
+            return;
         }
+        let old_angle = self.facing.angle();
+        self.facing = if left {
+            self.facing.turn_left()
+        } else {
+            self.facing.turn_right()
+        };
+        self.motion = Motion::Turning {
+            from_angle: old_angle,
+            to_angle: self.facing.angle(),
+            progress: 0.0,
+        };
     }
 
-    fn update_classic(&mut self, input: Option<&GameInput>, map: &dyn TileMap, dt: f64) {
-        // Advance any in-progress animation
+    /// Begin an eased slide into the target cell (already approved by
+    /// `World::resolve_move`, possibly on another floor — the position
+    /// and facing are continuous either way).
+    pub fn start_move(&mut self, nx: i32, ny: i32) {
+        if !self.is_idle() {
+            return;
+        }
+        let from_x = self.camera.x;
+        let from_y = self.camera.y;
+        self.grid_x = nx;
+        self.grid_y = ny;
+        self.motion = Motion::Moving {
+            from_x,
+            from_y,
+            to_x: nx as f64 + 0.5,
+            to_y: ny as f64 + 0.5,
+            progress: 0.0,
+        };
+    }
+
+    /// Advance any in-progress animation and settle the eye height on the
+    /// floor surface under the camera.
+    pub fn advance(&mut self, dt: f64, heights: &NobiscuitHeightMap) {
         match &mut self.motion {
             Motion::Moving {
                 from_x,
@@ -210,97 +259,57 @@ impl Player {
             }
             Motion::Idle => {}
         }
-
-        // Accept new input only when idle
-        if !matches!(self.motion, Motion::Idle) {
-            return;
-        }
-
-        let Some(input) = input else { return };
-
-        match input {
-            GameInput::TurnLeft => {
-                let old_angle = self.facing.angle();
-                self.facing = self.facing.turn_left();
-                self.motion = Motion::Turning {
-                    from_angle: old_angle,
-                    to_angle: self.facing.angle(),
-                    progress: 0.0,
-                };
-            }
-            GameInput::TurnRight => {
-                let old_angle = self.facing.angle();
-                self.facing = self.facing.turn_right();
-                self.motion = Motion::Turning {
-                    from_angle: old_angle,
-                    to_angle: self.facing.angle(),
-                    progress: 0.0,
-                };
-            }
-            GameInput::MoveForward => {
-                self.try_grid_move(self.facing, map);
-            }
-            GameInput::MoveBackward => {
-                // Move in reverse direction (no turning)
-                let reverse = self.facing.turn_left().turn_left();
-                self.try_grid_move(reverse, map);
-            }
-            _ => {}
-        }
+        self.camera.z = heights.floor_height_at(self.camera.x, self.camera.y) + 0.5;
     }
 
-    fn update_modern(&mut self, input: Option<&GameInput>, map: &dyn TileMap, dt: f64) {
-        let Some(input) = input else { return };
-        match input {
-            GameInput::TurnLeft => {
-                self.camera.angle =
-                    (self.camera.angle - FREE_TURN_SPEED * dt).rem_euclid(std::f64::consts::TAU);
-            }
-            GameInput::TurnRight => {
-                self.camera.angle =
-                    (self.camera.angle + FREE_TURN_SPEED * dt).rem_euclid(std::f64::consts::TAU);
-            }
-            GameInput::MoveForward | GameInput::MoveBackward => {
-                let sign = if matches!(input, GameInput::MoveForward) {
-                    1.0
-                } else {
-                    -1.0
-                };
-                let step = FREE_MOVE_SPEED * dt * sign;
-                let move_x = self.camera.angle.cos() * step;
-                let move_y = self.camera.angle.sin() * step;
-
-                let next_x = self.camera.x + move_x;
-                if !collides_with_wall(next_x, self.camera.y, COLLISION_RADIUS, map) {
-                    self.camera.x = next_x;
-                }
-                let next_y = self.camera.y + move_y;
-                if !collides_with_wall(self.camera.x, next_y, COLLISION_RADIUS, map) {
-                    self.camera.y = next_y;
-                }
-                self.grid_x = self.camera.x.floor() as i32;
-                self.grid_y = self.camera.y.floor() as i32;
-            }
-            _ => {}
-        }
+    /// Rotate the camera by a continuous angle (modern mode, Issue #12).
+    pub fn free_turn(&mut self, left: bool, dt: f64) {
+        let delta = FREE_TURN_SPEED * dt;
+        let delta = if left { -delta } else { delta };
+        self.camera.angle = (self.camera.angle + delta).rem_euclid(std::f64::consts::TAU);
     }
 
-    fn try_grid_move(&mut self, dir: Dir, map: &dyn TileMap) {
-        let nx = self.grid_x + dir.dx();
-        let ny = self.grid_y + dir.dy();
+    /// Continuous displacement for one frame of forward/backward input
+    /// (modern mode, Issue #12).
+    pub fn free_displacement(&self, backward: bool, dt: f64) -> (f64, f64) {
+        let sign = if backward { -1.0 } else { 1.0 };
+        let step = FREE_MOVE_SPEED * dt * sign;
+        (
+            self.camera.angle.cos() * step,
+            self.camera.angle.sin() * step,
+        )
+    }
 
-        if !map.is_solid(nx, ny) {
-            let from_x = self.camera.x;
-            let from_y = self.camera.y;
-            self.grid_x = nx;
-            self.grid_y = ny;
-            self.motion = Motion::Moving {
-                from_x,
-                from_y,
-                to_x: nx as f64 + 0.5,
-                to_y: ny as f64 + 0.5,
-                progress: 0.0,
-            };
+    /// Attempt a free move along a single axis against `map` (modern
+    /// mode): the move is all-or-nothing per axis, so combining the two
+    /// axes slides along walls. Returns true when the position changed.
+    /// Floor switching is NOT decided here — when a wall blocks the move,
+    /// `World::free_move_axis` retries through `resolve_move`, so a
+    /// staircase exit is honoured exactly like a classic grid step
+    /// (Issue #30).
+    pub fn free_move_axis(&mut self, dx: f64, dy: f64, map: &dyn TileMap) -> bool {
+        debug_assert!(
+            dx == 0.0 || dy == 0.0,
+            "free_move_axis moves along one axis"
+        );
+        if dx != 0.0 {
+            let next_x = self.camera.x + dx;
+            if collides_with_wall(next_x, self.camera.y, COLLISION_RADIUS, map) {
+                return false;
+            }
+            self.camera.x = next_x;
+            self.grid_x = self.camera.x.floor() as i32;
+            true
+        } else if dy != 0.0 {
+            let next_y = self.camera.y + dy;
+            if collides_with_wall(self.camera.x, next_y, COLLISION_RADIUS, map) {
+                return false;
+            }
+            self.camera.y = next_y;
+            self.grid_y = self.camera.y.floor() as i32;
+            true
+        } else {
+            false
         }
     }
 }
@@ -327,7 +336,7 @@ fn lerp_angle(from: f64, to: f64, t: f64) -> f64 {
     from + diff * t
 }
 
-/// Circle-vs-tile collision check against solid map cells.
+/// Circle-vs-tile collision check against solid map cells (modern mode).
 fn collides_with_wall(x: f64, y: f64, radius: f64, map: &dyn TileMap) -> bool {
     let min_x = (x - radius).floor() as i32;
     let max_x = (x + radius).floor() as i32;
@@ -355,7 +364,7 @@ fn collides_with_wall(x: f64, y: f64, radius: f64, map: &dyn TileMap) -> bool {
 mod tests {
     use super::*;
     use crate::nobiscuit_map::NobiscuitMap;
-    use crate::tiles::TILE_EMPTY;
+    use crate::tiles::{TILE_DOOR_FUSUMA, TILE_EMPTY};
 
     fn open_room(w: usize, h: usize) -> NobiscuitMap {
         let mut map = NobiscuitMap::new(w, h);
@@ -379,7 +388,7 @@ mod tests {
         let mut player = Player::new(3.5, 3.5);
         player.set_mode(PlayerMode::Modern);
 
-        player.update(Some(&GameInput::TurnRight), &map, 0.1);
+        player.free_turn(false, 0.1);
         assert!(
             player.camera.angle > 0.0 && player.camera.angle < std::f64::consts::FRAC_PI_4,
             "expected small continuous rotation, got {}",
@@ -388,9 +397,11 @@ mod tests {
 
         let start_x = player.camera.x;
         let start_y = player.camera.y;
-        player.update(Some(&GameInput::MoveForward), &map, 0.1);
-        let moved = ((player.camera.x - start_x).powi(2) + (player.camera.y - start_y).powi(2))
-            .sqrt();
+        let (dx, dy) = player.free_displacement(false, 0.1);
+        player.free_move_axis(dx, 0.0, &map);
+        player.free_move_axis(0.0, dy, &map);
+        let moved =
+            ((player.camera.x - start_x).powi(2) + (player.camera.y - start_y).powi(2)).sqrt();
         assert!((moved - FREE_MOVE_SPEED * 0.1).abs() < 1e-6);
     }
 
@@ -404,7 +415,9 @@ mod tests {
         player.camera.y = 2.5;
         player.camera.angle = std::f64::consts::FRAC_PI_4;
 
-        player.update(Some(&GameInput::MoveForward), &map, 0.1);
+        let (dx, dy) = player.free_displacement(false, 0.1);
+        player.free_move_axis(dx, 0.0, &map);
+        player.free_move_axis(0.0, dy, &map);
 
         assert!(
             player.camera.x <= 4.0 - COLLISION_RADIUS,
@@ -415,6 +428,26 @@ mod tests {
             player.camera.y > 2.5,
             "player should slide along the wall on y axis: y={}",
             player.camera.y
+        );
+    }
+
+    #[test]
+    fn modern_mode_is_blocked_by_a_closed_door() {
+        // A closed door tile is solid until the game state opens it, in
+        // both control modes.
+        let mut map = open_room(7, 7);
+        map.set(4, 3, TILE_DOOR_FUSUMA);
+        let mut player = Player::new(3.5, 3.5);
+        player.set_mode(PlayerMode::Modern);
+
+        let (dx, dy) = player.free_displacement(false, 0.1);
+        player.free_move_axis(dx, 0.0, &map);
+        player.free_move_axis(0.0, dy, &map);
+
+        assert!(
+            player.camera.x <= 4.0 - COLLISION_RADIUS,
+            "player clipped into closed door: x={}",
+            player.camera.x
         );
     }
 

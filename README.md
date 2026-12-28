@@ -10,11 +10,21 @@ Inspired by Doraemon's "Home Maze" episode — wander through an endless house, 
 - Procedural wall textures (wood grain, nageshi, baseboard)
 - Perspective-correct floor and ceiling rendering
 - Multi-floor maze (1–12 floors, determined by the opening lottery)
-- Random house plans with bounded rooms, intact shared walls, and a long hallway
-  lined with doors on both sides; direct room connections create branching routes and loops
+- Random house plans (room interiors 3-5 x 3-4 cells (2-high beside the corridor), sized for tatami modules
+  and furniture under the owner's 2026-12-28 likeness-first scale ruling) with
+  room roles — genkan, living room, kitchen, bath, toilet, bedrooms — that
+  decide door types and floor materials (tatami, boards, wet-area tile, stone)
+- A width-2 corridor that spans only part of the floor, with doors on both sides;
+  a second corridor segment in a neighbouring band joins it directly through an
+  open passage (no door), so corridors bend and branch into a network;
+  direct room-to-room doors and living/bedroom window loops create branching routes
 - Walk-through windows with visible frames and a view into the next room, alongside
-  solid decorative glass windows and shoji
-- Connected stairs and a fixed final goal floor
+  solid decorative shoji placed as continuous runs along a wall
+- Role-based furniture sprites (TV, desk, tansu chest, fridge) and an indoor
+  warm off-white ceiling
+- Real staircases: a landing-steps-landing run reserved at the same (x, y) on both
+  floors of a boundary, with sloped floors via a HeightMap — you walk up and down,
+  turning back mid-flight works, and the goal floor is generated around its stairwell
 - Biscuit sprites with hunger system
 - Semi-transparent minimap overlay
 - Floor indicator HUD

@@ -6,7 +6,76 @@ All notable changes to nobiscuit are documented in this file. The format is base
 
 ## [Unreleased]
 
+### Added
+- Player control modes (#12, PR #37 by @xingmangzxy, rebased onto the
+  #38/#30/#33 world): press `C` during play to toggle between **Classic**
+  (grid steps, 90-degree turns — the default) and **Modern** (continuous
+  movement along the camera angle, smooth free-angle turning, circle
+  collision with wall sliding). Switching back to Classic snaps the
+  player to the current tile centre and nearest cardinal direction.
+  Modern movement is resolved by the world (`World::free_move_axis`):
+  an axis move blocked by a wall is retried through `resolve_move`, so
+  modern mode climbs and descends the real staircases (#30) under
+  exactly the classic rule — no teleport and no bypass around closed
+  doors or walls — and the eye height follows the staircase slope the
+  same way. Mode is toggled in-game only; it is not persisted.
+
 ### Changed
+- Corridors now form a network instead of a single straight strip (#33):
+  a floor can reserve a second corridor segment in a band beside the main
+  corridor, overlapping its x-range, and the two segments join DIRECTLY
+  through their shared wall — the wall is removed over up to two cells as
+  an open passage, with no door and no window, so the type-consistency
+  rule (door<->door, window<->window, stairs<->stairs) is untouched.
+  Corridors bend and branch instead of only meeting through rooms.
+  Junctions occur on at least 90% of floors on the tooling generation
+  path and at least 75% of planned floors at 31x25 and up (structurally
+  counted in tests, not by screenshot). Staircase bands stay out of the
+  corridor network except for their entry openings.
+- Stairs are real staircases, not touch-to-teleport tiles (#30): each floor
+  boundary gets one stairwell — a straight run of landing + steps + landing,
+  two rows wide — reserved at the identical (x, y, direction) on both floors.
+  The world plan (band layout + stairwells) is decided before any floor is
+  generated, and the stairwell sits outside the room connection graph: stairs
+  connect only to stairs, entered through a single opening on the entry side.
+  A new `NobiscuitHeightMap` (termray `HeightMap`) raises floor and ceiling
+  linearly across the run, the player's eye height follows the slope during
+  the grid-slide animation, and floor switching is position-driven in
+  `World::resolve_move` — walking off the top step onto the next floor (or
+  turning around and walking back down) just works. The teleport landing,
+  first-match stair search and empty-cell fallback landing are deleted, as
+  are the stair arrow sprites. The goal floor is now generated procedurally
+  around its shared stairwell instead of using a fixed template, and
+  single-floor worlds start on the stairwell's top landing.
+- Door open state is now keyed per floor ((floor, x, y)); the old (x, y)-only
+  key let a door's state leak onto the same coordinates of another floor.
+- House plans returned to the Nobi house room composition (#38): room interiors
+  are now 3-5 x 3-4 cells (2-high beside the corridor) (was up to 9x9), laid out as bands of rooms with a
+  width-2 corridor that spans only part of the floor (was a width-3 wall-to-wall
+  hallway). Per the owner's 2026-12-28 ruling, the scale is deliberately larger
+  than Issue #4's original 2x2-4x3 dimensions — likeness to the Nobi house takes
+  priority — with rooms structured by tatami modules, role floors and furniture
+  so the larger scale does not read as empty halls. Rooms carry roles (genkan /
+  living / kitchen / bath / toilet / bedroom) assigned per floor; door types and
+  floor materials (tatami, boards, wet-area tile, genkan stone) are decided by
+  the roles on both sides of an opening instead of by room area.
+- Openings are type-consistent: spanning-tree connections are always doors, and
+  pass-through windows appear only as extra loops between living/bedroom space,
+  so no room's only entrance is a window. The "first room-to-room link is always
+  a window" rule is removed. Dead-end rooms get a second opening first in loop
+  selection (~30% of remaining pairs).
+- Interior palette follows the 2005 anime approximations: cream walls (#F2EAD8),
+  dark-wood members (#6B4A2F), and a warm off-white ceiling (#EFE9DC) instead of
+  sky blue. Wall grooves and per-tile variation are weakened (a strong pillar
+  line only every third tile) so flat walls no longer read as pillar rows.
+- Decorative shoji are placed as one continuous run along a wall instead of
+  per-cell rolls; decorative glass windows are no longer placed on interior
+  walls. Rooms are dressed by role with furniture sprites (TV and desk in the
+  living room, desk or tansu in bedrooms, fridge in the kitchen).
+- Connectivity is verified in release builds too; a failed floor regenerates
+  with the advanced seed stream instead of relying on debug assertions.
+
+### Changed (earlier in this cycle)
 - Rebuilt ordinary floors as one non-overlapping BSP house plan with bounded rooms,
   a long hallway lined with doors on both sides, and at most one opening per shared
   region pair. Removed duplicate wall openings and regeneration/wall-off repairs (#35).

@@ -2,10 +2,14 @@
 #![allow(dead_code)]
 #[path = "../src/game.rs"]
 mod game;
+#[path = "../src/heights.rs"]
+mod heights;
 #[path = "../src/maze.rs"]
 mod maze;
 #[path = "../src/nobiscuit_map.rs"]
 mod nobiscuit_map;
+#[path = "../src/player.rs"]
+mod player;
 #[path = "../src/textures.rs"]
 mod textures;
 #[path = "../src/tiles.rs"]
@@ -94,7 +98,7 @@ fn rooms_remain_separate_after_closing_openings() {
         let mut occupied = HashSet::new();
         let mut regions = HashSet::new();
         for r in rooms {
-            assert!((3..=9).contains(&r.w) && (3..=9).contains(&r.h));
+            assert!((3..=5).contains(&r.w) && (2..=4).contains(&r.h));
             let id = l[r.y * w + r.x];
             assert!(regions.insert(id), "merged rooms seed={seed} {w}x{h}");
             for y in r.y..r.y + r.h {
@@ -138,9 +142,21 @@ fn links(m: &NobiscuitMap) -> Vec<(usize, usize, u8, usize, usize)> {
 #[test]
 fn shared_wall_has_at_most_one_opening() {
     samples(|m, _, seed, w, h| {
+        let l = labels(m, false);
         let mut seen = HashSet::new();
-        for (a, b, _, _, _) in links(m) {
-            assert!(seen.insert((a, b)), "duplicate opening seed={seed} {w}x{h}");
+        for (a, b, _, x, y) in links(m) {
+            // Issue #33: a room may open onto two different corridor
+            // segments of the same hall network through two different
+            // walls (the segments share one label once joined). The
+            // invariant is per shared wall line, not per label pair.
+            let north_south = l[(y - 1) * w + x] != usize::MAX
+                && l[(y + 1) * w + x] != usize::MAX
+                && l[(y - 1) * w + x] != l[(y + 1) * w + x];
+            let line = if north_south { (0, y) } else { (1, x) };
+            assert!(
+                seen.insert((a, b, line)),
+                "duplicate opening on one wall seed={seed} {w}x{h}"
+            );
         }
     });
 }
@@ -165,33 +181,44 @@ fn no_isolated_pillars_after_doors_open() {
     });
 }
 #[test]
-fn room_to_room_routes_include_window() {
-    room_routes(TILE_WINDOW_PASS);
-}
-#[test]
 fn room_to_room_routes_include_door() {
-    room_routes(TILE_DOOR_FUSUMA);
-}
-fn room_routes(kind: u8) {
     samples(|m, r, seed, w, h| {
         let l = labels(m, false);
         let ids: HashSet<_> = r.iter().map(|r| l[r.y * w + r.x]).collect();
         assert!(
-            links(m).iter().any(|&(a, b, t, _, _)| ids.contains(&a)
-                && ids.contains(&b)
-                && if kind == TILE_WINDOW_PASS {
-                    t == kind
-                } else {
-                    door(t)
-                }),
+            links(m)
+                .iter()
+                .any(|&(a, b, t, _, _)| ids.contains(&a) && ids.contains(&b) && door(t)),
             "missing room route seed={seed} {w}x{h}"
         );
     });
 }
 #[test]
-fn long_hallway_has_two_distinct_doors_each_side() {
+fn window_routes_exist_across_seeds() {
+    // Windows are extra loops between living/bedroom space only, so they
+    // are not guaranteed on every single floor — but across seeds at the
+    // standard size they must be a regular feature, not a rarity.
+    let mut with_window = 0;
+    for seed in 0..40 {
+        let (m, r) = maze::generate_maze(31, 25, &mut StdRng::seed_from_u64(seed));
+        let l = labels(&m, false);
+        let ids: HashSet<_> = r.iter().map(|r| l[r.y * 31 + r.x]).collect();
+        if links(&m)
+            .iter()
+            .any(|&(a, b, t, _, _)| ids.contains(&a) && ids.contains(&b) && t == TILE_WINDOW_PASS)
+        {
+            with_window += 1;
+        }
+    }
+    assert!(
+        with_window >= 30,
+        "only {with_window}/40 floors had a window route"
+    );
+}
+#[test]
+fn main_corridor_is_width_two_with_network_entrances_each_side() {
     samples(|m, r, seed, w, h| {
-        if w.min(h) < 19 || w.max(h) < 25 {
+        if w.min(h) < 13 || w.max(h) < 15 {
             return;
         }
         let l = labels(m, false);
@@ -202,49 +229,90 @@ fn long_hallway_has_two_distinct_doors_each_side() {
             .filter(|(_, id)| **id != usize::MAX && !ids.contains(id))
             .map(|(i, _)| (i % w, i / w))
             .collect();
-        assert!(!hall.is_empty());
-        let x0 = hall.iter().map(|p| p.0).min().unwrap();
-        let x1 = hall.iter().map(|p| p.0).max().unwrap();
-        let y0 = hall.iter().map(|p| p.1).min().unwrap();
-        let y1 = hall.iter().map(|p| p.1).max().unwrap();
-        let vertical = x1 - x0 == 2;
-        assert!(if vertical {
-            y1 - y0 + 1 >= 9
-        } else {
-            y1 - y0 == 2 && x1 - x0 + 1 >= 9
-        });
+        assert!(!hall.is_empty(), "no corridor seed={seed} {w}x{h}");
+        let hall_id = l[hall[0].1 * w + hall[0].0];
+        // Issue #33: the hall label is the whole corridor NETWORK (the
+        // main corridor plus any directly joined branch segments), so
+        // locate the main corridor inside it: the longest run of cells
+        // that is hall on two adjacent rows over the same x-interval.
+        let hall_set: HashSet<(usize, usize)> = hall.iter().copied().collect();
+        let mut main_run: Option<(usize, usize, usize)> = None; // (y0, x0, x1)
+        for y in 0..h - 1 {
+            let mut x = 0;
+            while x < w {
+                if hall_set.contains(&(x, y)) && hall_set.contains(&(x, y + 1)) {
+                    let start = x;
+                    while x < w && hall_set.contains(&(x, y)) && hall_set.contains(&(x, y + 1)) {
+                        x += 1;
+                    }
+                    // The main corridor is exactly 2 rows high: the wall
+                    // rows just outside the run hold at most the 2
+                    // junction cells where a branch segment joins
+                    // (Issue #33). A branch segment's own rows are 3-4
+                    // high, so its sub-runs fail this check.
+                    let outside = |yy: usize, a: usize, b: usize| {
+                        (a..=b).filter(|&xx| hall_set.contains(&(xx, yy))).count()
+                    };
+                    let above_ok = y == 0 || outside(y - 1, start, x - 1) <= 2;
+                    let below_ok = y + 2 >= h || outside(y + 2, start, x - 1) <= 2;
+                    let cand = (y, start, x - 1);
+                    if above_ok
+                        && below_ok
+                        && main_run.is_none_or(|(_, a, b)| cand.2 - cand.1 > b - a)
+                    {
+                        main_run = Some(cand);
+                    }
+                } else {
+                    x += 1;
+                }
+            }
+        }
+        let (y0, x0, x1) = main_run.expect("no 2-high corridor run");
+        let y1 = y0 + 1;
+        // Issue #4 corridor width is 1-2: the reserved band is 2 cells
+        // high and a long run, but it no longer spans wall to wall.
+        let min_len = if w >= 19 { 8 } else { 7 };
+        assert!(
+            x1 - x0 + 1 >= min_len,
+            "corridor too short seed={seed} {w}x{h}"
+        );
+        assert!(
+            x0 > 1 || x1 < w - 2,
+            "corridor still spans wall to wall seed={seed} {w}x{h}"
+        );
+        // Entrances per side: rooms on that side of the main corridor
+        // holding a door anywhere onto the corridor network, plus the
+        // open junction itself when a branch segment joins through that
+        // side's wall (Issue #33: rooms beyond the junction reach the
+        // main corridor through the branch, so a side's doors are no
+        // longer all on the main corridor's own wall).
         let mut sides = [HashSet::new(), HashSet::new()];
-        for (a, b, t, x, y) in links(m) {
-            if !door(t) {
+        for (a, b, t, _, _) in links(m) {
+            if !door(t) || (a != hall_id && b != hall_id) {
                 continue;
             }
-            let side = if vertical {
-                if x + 1 == x0 {
-                    Some(0)
-                } else if x == x1 + 1 {
-                    Some(1)
-                } else {
-                    None
-                }
-            } else if y + 1 == y0 {
-                Some(0)
-            } else if y == y1 + 1 {
-                Some(1)
-            } else {
-                None
-            };
-            if let Some(s) = side {
-                if ids.contains(&a) {
-                    sides[s].insert(a);
-                }
-                if ids.contains(&b) {
-                    sides[s].insert(b);
-                }
+            let room = if a == hall_id { b } else { a };
+            if !ids.contains(&room) {
+                continue;
+            }
+            let rect = r.iter().find(|rr| l[rr.y * w + rr.x] == room).unwrap();
+            if rect.y + rect.h - 1 < y0 {
+                sides[0].insert(room);
+            } else if rect.y > y1 {
+                sides[1].insert(room);
+            }
+        }
+        for x in x0..=x1 {
+            if y0 >= 1 && l[(y0 - 1) * w + x] == hall_id {
+                sides[0].insert(usize::MAX); // north junction
+            }
+            if l[(y1 + 1) * w + x] == hall_id {
+                sides[1].insert(usize::MAX); // south junction
             }
         }
         assert!(
             sides.iter().all(|s| s.len() >= 2),
-            "hall doors seed={seed} {w}x{h}"
+            "corridor doors seed={seed} {w}x{h}: {sides:?}"
         );
     });
 }
@@ -271,12 +339,39 @@ fn world_items_and_stairs_reachable() {
                         "item unreachable seed={seed} {w}x{h} floor={i}"
                     );
                 }
+                // Staircases are footprints now (Issue #30): the stair
+                // tiles on a floor are exactly the cells of its shafts —
+                // an up-run for each boundary below the top floor, a
+                // down-run for each boundary above the ground floor.
+                let shaft_area = |end: maze::StairEnd| {
+                    f.shafts
+                        .iter()
+                        .filter(|s| s.end == end)
+                        .map(|s| s.shaft.cols() * 2)
+                        .sum::<usize>()
+                };
                 for (t, count) in [
-                    (TILE_STAIRS_UP, usize::from(i < 2)),
-                    (TILE_STAIRS_DOWN, usize::from(i > 0)),
+                    (TILE_STAIRS_UP, shaft_area(maze::StairEnd::Lower)),
+                    (TILE_STAIRS_DOWN, shaft_area(maze::StairEnd::Upper)),
                     (TILE_GOAL, usize::from(i == 2)),
                 ] {
-                    assert_eq!(all.iter().filter(|&&v| v == t).count(), count);
+                    assert_eq!(
+                        all.iter().filter(|&&v| v == t).count(),
+                        count,
+                        "stair footprint mismatch seed={seed} {w}x{h} floor={i}"
+                    );
+                }
+                if i < 2 {
+                    assert!(
+                        shaft_area(maze::StairEnd::Lower) > 0,
+                        "no up staircase floor={i}"
+                    );
+                }
+                if i > 0 {
+                    assert!(
+                        shaft_area(maze::StairEnd::Upper) > 0,
+                        "no down staircase floor={i}"
+                    );
                 }
                 assert!(
                     l.iter()
@@ -483,7 +578,7 @@ fn sprite_pixels_occlude_frame_but_transparent_holes_do_not() {
             &mut fb,
             std::slice::from_ref(&s),
             &rays,
-            &textures::NobiscuitTextures,
+            &textures::NobiscuitTextures::default(),
             20.0,
         );
         let before = pixels(&fb);
@@ -560,7 +655,7 @@ fn frames_cover_background_sprites_only_outside_opening() {
         &mut fb,
         std::slice::from_ref(&sprite),
         &rays,
-        &textures::NobiscuitTextures,
+        &textures::NobiscuitTextures::default(),
         20.0,
     );
     let before = pixels(&fb);
@@ -591,6 +686,8 @@ fn doors_close_at_distance_three_while_windows_remain_open() {
         floors: vec![game::Floor {
             map: m,
             sprites: vec![],
+            floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            shafts: vec![],
         }],
         current_floor: 0,
     };
@@ -607,21 +704,279 @@ fn doors_close_at_distance_three_while_windows_remain_open() {
         assert_eq!(world.current_map().get(4, 4), Some(TILE_WINDOW_PASS));
     }
 }
+/// Issue #30 oracles, replacing the old teleport-landing test: stairs are
+/// shared footprints, floor movement is position-driven through
+/// `World::resolve_move`, and a walk up a staircase and back down returns
+/// to the exact start cell and floor.
 #[test]
-fn stair_transitions_land_on_reachable_matching_stairs() {
-    let mut world = game::World::new(3, 25, 19, &mut StdRng::seed_from_u64(42));
-    for (target, dir, tile) in [
-        (1, game::StairDirection::Up, TILE_STAIRS_DOWN),
-        (2, game::StairDirection::Up, TILE_STAIRS_DOWN),
-        (1, game::StairDirection::Down, TILE_STAIRS_UP),
-        (0, game::StairDirection::Down, TILE_STAIRS_UP),
-    ] {
-        let (x, y) = world.change_floor(target, dir);
-        assert_eq!(world.current_map().get(x as i32, y as i32), Some(tile));
-        let l = labels(world.current_map(), true);
-        let id = l[y as usize * 25 + x as usize];
-        assert_ne!(id, usize::MAX);
-        assert!(l.iter().filter(|&&v| v != usize::MAX).all(|&v| v == id));
+fn stairwell_footprints_match_across_floors() {
+    for seed in [0, 7, 42] {
+        let world = game::World::new(4, 31, 25, &mut StdRng::seed_from_u64(seed));
+        for f in 0..3 {
+            let lower = world.floors[f]
+                .shafts
+                .iter()
+                .find(|s| s.end == maze::StairEnd::Lower)
+                .unwrap_or_else(|| panic!("floor {f} has no up staircase seed={seed}"));
+            let upper = world.floors[f + 1]
+                .shafts
+                .iter()
+                .find(|s| s.end == maze::StairEnd::Upper)
+                .unwrap_or_else(|| panic!("floor {} has no down staircase seed={seed}", f + 1));
+            assert_eq!(
+                lower.shaft, upper.shaft,
+                "boundary {f} footprint differs across floors seed={seed}"
+            );
+            assert_eq!(lower.boundary, f);
+            assert_eq!(upper.boundary, f);
+        }
+        // Heights are continuous across the boundary: the top landing is
+        // height 1 on the lower floor and height 0 on the upper floor,
+        // the foot landing 0 and -1.
+        for f in 0..3 {
+            let s = world.floors[f]
+                .shafts
+                .iter()
+                .find(|s| s.end == maze::StairEnd::Lower)
+                .unwrap()
+                .shaft;
+            let below = world.height_map(f);
+            let above = world.height_map(f + 1);
+            let (fx, tx) = (s.foot_col() as f64 + 0.5, s.top_col() as f64 + 0.5);
+            let y = s.y as f64 + 0.5;
+            assert_eq!(below.floor_height_at(fx, y), 0.0, "seed={seed} floor={f}");
+            assert_eq!(below.floor_height_at(tx, y), 1.0, "seed={seed} floor={f}");
+            assert_eq!(above.floor_height_at(fx, y), -1.0, "seed={seed} floor={f}");
+            assert_eq!(above.floor_height_at(tx, y), 0.0, "seed={seed} floor={f}");
+        }
+    }
+}
+
+#[test]
+fn stair_round_trip_via_resolve_move() {
+    let mut world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(42));
+    let s = world.floors[0]
+        .shafts
+        .iter()
+        .find(|s| s.end == maze::StairEnd::Lower)
+        .unwrap()
+        .shaft;
+    let d = s.dir;
+    let y = s.y as i32;
+    // Entry room cell -> foot opening -> foot landing -> steps -> top
+    // landing -> (cross) top opening -> exit room cell, and back.
+    let entry = (s.foot_col() as i32 - 2 * d, y);
+    let exit = (s.top_col() as i32 + 2 * d, y);
+    let mut pos = (0usize, entry.0, entry.1);
+    let mut transitions = 0;
+    for _ in 0..s.len + 8 {
+        if pos == (1, exit.0, exit.1) {
+            break;
+        }
+        world.current_floor = pos.0;
+        let next = world
+            .resolve_move(pos.1, pos.2, d, 0)
+            .expect("ascent blocked on the staircase");
+        if next.0 != pos.0 {
+            transitions += 1;
+        }
+        pos = next;
+    }
+    assert_eq!(pos, (1, exit.0, exit.1), "did not arrive at the upper exit");
+    assert_eq!(transitions, 1, "ascent must cross floors exactly once");
+    for _ in 0..s.len + 8 {
+        if pos == (0, entry.0, entry.1) {
+            break;
+        }
+        world.current_floor = pos.0;
+        let next = world
+            .resolve_move(pos.1, pos.2, -d, 0)
+            .expect("descent blocked on the staircase");
+        if next.0 != pos.0 {
+            transitions += 1;
+        }
+        pos = next;
+    }
+    assert_eq!(
+        pos,
+        (0, entry.0, entry.1),
+        "round trip did not return to start"
+    );
+    assert_eq!(transitions, 2, "round trip must cross floors exactly twice");
+}
+
+/// Issue #12 oracle: modern (free) movement climbs a real staircase and
+/// comes back down through `World::free_move_axis` — the same
+/// position-driven floor rule as classic grid steps, driven here in
+/// small continuous frames from the foot landing to the upper exit and
+/// back. Sideways pressure inside the shaft must not leak through the
+/// shaft's side wall onto the other floor.
+#[test]
+fn modern_mode_climbs_staircase_and_comes_back() {
+    let mut world = game::World::new(2, 25, 19, &mut StdRng::seed_from_u64(42));
+    let s = world.floors[0]
+        .shafts
+        .iter()
+        .find(|s| s.end == maze::StairEnd::Lower)
+        .unwrap()
+        .shaft;
+    let d = s.dir as f64;
+    // One frame of free movement at 30 fps.
+    let step = 3.5 / 30.0;
+    let mut player = player::Player::new(s.foot_col() as f64 + 0.5, s.y as f64 + 0.5);
+    player.set_mode(player::PlayerMode::Modern);
+    player.camera.angle = if s.dir >= 0 {
+        0.0
+    } else {
+        std::f64::consts::PI
+    };
+
+    // Sideways inside the shaft: the inter-band wall row blocks on both
+    // floors — no crossing, no penetration.
+    for _ in 0..10 {
+        world.free_move_axis(&mut player, 0.0, -step);
+    }
+    assert_eq!(
+        world.current_floor, 0,
+        "side wall inside shaft leaked floors"
+    );
+    assert!(
+        player.camera.y >= s.y as f64 + 0.25 - step,
+        "player penetrated the shaft side wall: y={}",
+        player.camera.y
+    );
+
+    // Climb: drive along the ascent until the floor switches, then a
+    // little further into the upper exit room.
+    for _ in 0..300 {
+        if world.current_floor == 1 {
+            break;
+        }
+        world.free_move_axis(&mut player, d * step, 0.0);
+    }
+    assert_eq!(
+        world.current_floor, 1,
+        "modern mode did not climb the staircase"
+    );
+    for _ in 0..10 {
+        world.free_move_axis(&mut player, d * step, 0.0);
+    }
+    assert!(
+        (player.camera.x - (s.top_col() as f64 + 0.5)) * d > 0.5,
+        "player should be past the top landing after crossing: x={}",
+        player.camera.x
+    );
+
+    // Turn around and descend the same staircase.
+    player.camera.angle += std::f64::consts::PI;
+    for _ in 0..300 {
+        if world.current_floor == 0 {
+            break;
+        }
+        world.free_move_axis(&mut player, -d * step, 0.0);
+    }
+    assert_eq!(
+        world.current_floor, 0,
+        "modern mode did not descend the staircase"
+    );
+    for _ in 0..10 {
+        world.free_move_axis(&mut player, -d * step, 0.0);
+    }
+    assert!(
+        (player.camera.x - (s.foot_col() as f64 + 0.5)) * d < -0.5,
+        "player should be back past the foot landing after descending: x={}",
+        player.camera.x
+    );
+}
+
+#[test]
+fn resolve_move_never_crosses_a_plain_wall() {
+    // No first-match landing, no EMPTY fallback: a step into a wall away
+    // from any staircase is simply blocked, even with a floor above.
+    let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(42));
+    assert_eq!(world.resolve_move(1, 1, 0, -1), None);
+    assert_eq!(world.resolve_move(1, 1, -1, 0), None);
+    // Beside a staircase: stepping sideways out of the shaft's north row
+    // hits the inter-band wall row on BOTH floors, so it must block too
+    // (no leak through the shaft's side wall).
+    let s = world.floors[0]
+        .shafts
+        .iter()
+        .find(|s| s.end == maze::StairEnd::Lower)
+        .unwrap()
+        .shaft;
+    let mid_x = s.foot_col() as i32 + s.dir * 2;
+    assert_eq!(world.resolve_move(mid_x, s.y as i32, 0, -1), None);
+    // ...while stepping along the south row inside the shaft is a plain
+    // same-floor move, not a crossing.
+    assert_eq!(
+        world.resolve_move(mid_x, s.y as i32, 0, 1),
+        Some((0, mid_x, s.y as i32 + 1))
+    );
+    // Floor-0 Upper-end guard: in a one-floor world the goal shaft's
+    // sealed foot end must block (no underflow, no crossing to floor -1).
+    let one = game::World::new(1, 15, 13, &mut StdRng::seed_from_u64(42));
+    let gs = one.floors[0].shafts[0].shaft;
+    assert_eq!(
+        one.resolve_move(gs.foot_col() as i32, gs.y as i32, -gs.dir, 0),
+        None
+    );
+}
+
+#[test]
+fn whole_world_is_one_connected_space_via_staircases() {
+    // BFS over (floor, x, y) driven by the REAL World::resolve_move —
+    // not a re-implementation of its rule — so a divergence in the game
+    // code fails here. Doors are pre-opened in the maps because they
+    // auto-open when the player is adjacent in the real game, and
+    // resolve_move (correctly) treats a closed door as solid. Every
+    // walkable cell of every floor must be reached from the ground-floor
+    // spawn; the staircases are the only way between floors, so this
+    // fails if any shaft is sealed or any plan shape disconnects.
+    let tiers: &[(&[u64], usize, usize, usize)] = &[
+        (&[0, 3, 42], 25, 19, 2),
+        (&[0, 3, 42], 31, 25, 3),
+        (&[0, 42], 51, 41, 5),
+        (&[42], 121, 91, 12),
+    ];
+    for &(seeds, w, h, floors) in tiers {
+        for &seed in seeds {
+            let mut world = game::World::new(floors, w, h, &mut StdRng::seed_from_u64(seed));
+            for floor in &mut world.floors {
+                for yy in 0..floor.map.height() {
+                    for xx in 0..floor.map.width() {
+                        if floor.map.get(xx as i32, yy as i32).is_some_and(door) {
+                            floor.map.set(xx, yy, TILE_EMPTY);
+                        }
+                    }
+                }
+            }
+            let mut seen: HashSet<(usize, i32, i32)> = HashSet::new();
+            let mut q = VecDeque::from([(0usize, 1i32, 1i32)]);
+            seen.insert((0, 1, 1));
+            while let Some((f, x, y)) = q.pop_front() {
+                world.current_floor = f;
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    if let Some(n) = world.resolve_move(x, y, dx, dy) {
+                        if seen.insert(n) {
+                            q.push_back(n);
+                        }
+                    }
+                }
+            }
+            for (f, floor) in world.floors.iter().enumerate() {
+                for yy in 0..floor.map.height() {
+                    for xx in 0..floor.map.width() {
+                        if !floor.map.is_solid(xx as i32, yy as i32) {
+                            assert!(
+                                seen.contains(&(f, xx as i32, yy as i32)),
+                                "unreachable cell floor={f} ({xx},{yy}) seed={seed} {w}x{h}x{floors}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -642,4 +997,153 @@ fn one_floor_start_reaches_goal_without_crossing_void() {
     for sprite in world.current_sprites() {
         assert_eq!(regions[sprite.y as usize * 15 + sprite.x as usize], start);
     }
+}
+
+#[test]
+fn every_region_has_a_door_entrance() {
+    // Absolute rule (kako, 2026-12-28): openings are type-consistent and
+    // no room's only entrance is a window. Windows may only appear as
+    // extra connections on top of a door.
+    samples(|m, _, seed, w, h| {
+        let l = labels(m, false);
+        let mut regions: HashSet<usize> =
+            l.iter().copied().filter(|&id| id != usize::MAX).collect();
+        let mut with_door: HashSet<usize> = HashSet::new();
+        for (a, b, t, _, _) in links(m) {
+            regions.insert(a);
+            regions.insert(b);
+            if door(t) {
+                with_door.insert(a);
+                with_door.insert(b);
+            }
+        }
+        for id in regions {
+            assert!(
+                with_door.contains(&id),
+                "region {id} has no door seed={seed} {w}x{h}"
+            );
+        }
+    });
+}
+
+#[test]
+fn roles_present_and_doors_follow_roles() {
+    use maze::RoomRole;
+    for seed in 0..40 {
+        for &(w, h) in &[(31, 25), (61, 45)] {
+            let (m, rooms) = maze::generate_maze(w, h, &mut StdRng::seed_from_u64(seed));
+            let count = |role: RoomRole| rooms.iter().filter(|r| r.role == role).count();
+            assert_eq!(count(RoomRole::Genkan), 1, "seed={seed} {w}x{h}");
+            assert_eq!(count(RoomRole::Living), 1, "seed={seed} {w}x{h}");
+            assert!(count(RoomRole::Toilet) >= 1, "seed={seed} {w}x{h}");
+            assert!(count(RoomRole::Bath) >= 1, "seed={seed} {w}x{h}");
+            assert!(count(RoomRole::Kitchen) >= 1, "seed={seed} {w}x{h}");
+            // A genkan door must appear (spawn room opens through it), and
+            // toilet doors must serve the water rooms: check via links and
+            // the closed-opening region labels.
+            let l = labels(&m, false);
+            let role_at = |label: usize| {
+                rooms
+                    .iter()
+                    .find(|r| l[r.y * w + r.x] == label)
+                    .map(|r| r.role)
+            };
+            let mut saw_genkan_door = false;
+            for (a, b, t, _, _) in links(&m) {
+                let roles = [role_at(a), role_at(b)];
+                let expected = if roles.contains(&Some(RoomRole::Genkan)) {
+                    TILE_DOOR_GENKAN
+                } else if roles
+                    .iter()
+                    .any(|r| matches!(r, Some(RoomRole::Toilet) | Some(RoomRole::Bath)))
+                {
+                    TILE_DOOR_TOILET
+                } else if roles.contains(&Some(RoomRole::Kitchen)) {
+                    TILE_DOOR_KITCHEN
+                } else {
+                    // Includes corridor-facing doors: the corridor side
+                    // contributes no role (role_at is None), so the room
+                    // side's role alone decides — bedroom/living/corridor
+                    // pairs fall through to fusuma here.
+                    TILE_DOOR_FUSUMA
+                };
+                if door(t) {
+                    assert_eq!(
+                        t, expected,
+                        "door type mismatch seed={seed} {w}x{h} roles={roles:?}"
+                    );
+                }
+                if t == TILE_DOOR_GENKAN {
+                    saw_genkan_door = true;
+                }
+                if t == TILE_WINDOW_PASS {
+                    // Windows only between living/bedroom space (or corridor).
+                    for r in roles.iter().flatten() {
+                        assert!(
+                            matches!(r, RoomRole::Living | RoomRole::Bedroom),
+                            "window into {r:?} seed={seed} {w}x{h}"
+                        );
+                    }
+                }
+            }
+            assert!(saw_genkan_door, "no genkan door seed={seed} {w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn release_mode_connectivity_over_many_seeds() {
+    // Run under `cargo test --release`, this exercises the generator
+    // compiled without debug assertions — the same code path release
+    // builds ship. The oracle is the independent label flood fill above,
+    // not the generator's own connectivity check. generate_floor itself
+    // verifies connectivity in all build modes and regenerates on
+    // failure (#38).
+    for seed in 0..60 {
+        for &(w, h) in &[(15, 13), (31, 25), (61, 45), (121, 91)] {
+            for floor in 0..3 {
+                let m = maze::generate_floor(w, h, floor, 3, &mut StdRng::seed_from_u64(seed));
+                let l = labels(&m, true);
+                // Ordinary floors start at (1,1); the goal floor's entrance
+                // is its down-stair.
+                let start = if floor == 2 {
+                    let pos = cells(&m)
+                        .iter()
+                        .position(|&t| t == TILE_STAIRS_DOWN)
+                        .expect("goal floor has no down stair");
+                    l[pos]
+                } else {
+                    l[w + 1]
+                };
+                assert_ne!(start, usize::MAX, "spawn sealed seed={seed} {w}x{h}");
+                assert!(
+                    l.iter()
+                        .filter(|&&id| id != usize::MAX)
+                        .all(|&id| id == start),
+                    "disconnected floor seed={seed} {w}x{h} floor={floor}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn decorative_shoji_form_runs_not_scatter() {
+    // Decorative shoji must appear as runs of >= 2 along a wall (one
+    // continuous unit), never as isolated single cells, and decorative
+    // glass windows must not appear on interior walls at all.
+    samples(|m, _, seed, w, h| {
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let t = m.get(x as i32, y as i32).unwrap();
+                assert_ne!(t, TILE_WINDOW, "interior glass window seed={seed} {w}x{h}");
+                if t == TILE_SHOJI {
+                    let run = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .iter()
+                        .any(|&(dx, dy)| m.get(x as i32 + dx, y as i32 + dy) == Some(TILE_SHOJI));
+                    assert!(run, "isolated shoji at {x},{y} seed={seed} {w}x{h}");
+                }
+            }
+        }
+    });
 }
