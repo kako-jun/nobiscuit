@@ -22,13 +22,17 @@ use crate::tiles::{
 pub struct NobiscuitTextures {
     floor_kinds: Option<Rc<Vec<FloorKind>>>,
     floor_width: usize,
+    /// Floor height when the floor wraps (Issue #44); 0 keeps the
+    /// clamped lookup of the non-wrapping goal floor.
+    floor_height: usize,
 }
 
 impl NobiscuitTextures {
-    pub fn with_floor_kinds(kinds: Rc<Vec<FloorKind>>, width: usize) -> Self {
+    pub fn with_floor_kinds(kinds: Rc<Vec<FloorKind>>, width: usize, height: usize) -> Self {
         Self {
             floor_kinds: Some(kinds),
             floor_width: width,
+            floor_height: height,
         }
     }
 
@@ -38,6 +42,18 @@ impl NobiscuitTextures {
         };
         let x = world_x.floor() as i32;
         let y = world_y.floor() as i32;
+        if self.floor_height > 0 {
+            // Torus floor (Issue #44): the renderer samples copies of
+            // the floor shifted by whole map sizes, so the material
+            // lookup wraps — the pattern functions keep the raw
+            // coordinates, which keeps the pattern itself continuous.
+            let x = x.rem_euclid(self.floor_width as i32) as usize;
+            let y = y.rem_euclid(self.floor_height as i32) as usize;
+            return kinds
+                .get(y * self.floor_width + x)
+                .copied()
+                .unwrap_or(FloorKind::Tatami);
+        }
         if x < 0 || y < 0 || (x as usize) >= self.floor_width {
             return FloorKind::Tatami;
         }
@@ -566,7 +582,7 @@ mod tests {
             FloorKind::Water,
             FloorKind::Stone,
         ]);
-        let tex = NobiscuitTextures::with_floor_kinds(kinds, 4);
+        let tex = NobiscuitTextures::with_floor_kinds(kinds, 4, 0);
         let tatami = tex.sample_floor(0.5, 0.5, 1.0);
         let wood = tex.sample_floor(1.5, 0.5, 1.0);
         let water = tex.sample_floor(2.5, 0.5, 1.0);

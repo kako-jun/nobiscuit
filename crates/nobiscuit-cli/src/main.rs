@@ -189,6 +189,12 @@ fn main() {
                         }
                     }
 
+                    // Tell the player whether the current floor wraps
+                    // (Issue #44) before advancing: seam crossings
+                    // animate into the adjacent copy and the position
+                    // canonicalises once the step completes.
+                    player.wrap_dims = world.torus_dims();
+
                     // Advance the player animation; the eye height follows
                     // the floor (flat rooms, staircase slopes) underneath.
                     let heights = world.current_height_map();
@@ -220,6 +226,7 @@ fn main() {
                         player.camera.y.max(0.0) as usize,
                         map_w,
                         map_h,
+                        world.torus_dims().is_some(),
                     );
 
                     // Update game state (hunger, pickups, doors)
@@ -303,13 +310,57 @@ fn main() {
                         let current_map = world.current_map();
                         let heights = world.current_height_map();
                         let num_rays = fb.width();
-                        let rays = player
-                            .camera
-                            .cast_all_rays(current_map, num_rays, MAX_DEPTH);
+                        // Torus floors (Issue #44) render through the
+                        // tiled TorusView with the camera shifted into
+                        // the centre copy, so walls, floor, sprites and
+                        // window light all continue across the seam.
+                        // The goal floor keeps the plain path below.
+                        let torus_view = world
+                            .torus_dims()
+                            .map(|_| crate::nobiscuit_map::TorusView::new(current_map, MAX_DEPTH));
+                        let mut render_camera = termray::Camera::with_z(
+                            player.camera.x,
+                            player.camera.y,
+                            player.camera.z,
+                            player.camera.angle,
+                            player.camera.fov,
+                        );
+                        render_camera.set_pitch(player.camera.pitch);
+                        let mut sprite_copies: Vec<termray::Sprite> = Vec::new();
+                        let (render_map, sprite_slice): (&dyn TileMap, &[termray::Sprite]) =
+                            match &torus_view {
+                                Some(view) => {
+                                    let (ox, oy) = view.origin();
+                                    render_camera.x += ox as f64;
+                                    render_camera.y += oy as f64;
+                                    let (cx, cy) = view.copies();
+                                    let (mw, mh) =
+                                        (current_map.width() as f64, current_map.height() as f64);
+                                    for b in 0..cy {
+                                        for a in 0..cx {
+                                            for s in world.current_sprites() {
+                                                sprite_copies.push(termray::Sprite {
+                                                    x: s.x + a as f64 * mw,
+                                                    y: s.y + b as f64 * mh,
+                                                    sprite_type: s.sprite_type,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    (view as &dyn TileMap, sprite_copies.as_slice())
+                                }
+                                None => (current_map as &dyn TileMap, world.current_sprites()),
+                            };
+                        let rays = render_camera.cast_all_rays(render_map, num_rays, MAX_DEPTH);
 
                         let tex = NobiscuitTextures::with_floor_kinds(
                             world.current_floor_kinds(),
                             current_map.width(),
+                            if torus_view.is_some() {
+                                current_map.height()
+                            } else {
+                                0
+                            },
                         );
 
                         // Floor and ceiling (staircase slopes included)
@@ -318,17 +369,17 @@ fn main() {
                             &rays,
                             &tex,
                             &heights,
-                            &player.camera,
+                            &render_camera,
                             MAX_DEPTH,
                         );
 
                         // Walls
-                        render_walls(&mut fb, &rays, &tex, &heights, &player.camera, MAX_DEPTH);
+                        render_walls(&mut fb, &rays, &tex, &heights, &render_camera, MAX_DEPTH);
 
                         // Sprites (biscuits + goal + furniture)
                         let projected = termray::project_sprites(
-                            world.current_sprites(),
-                            &player.camera,
+                            sprite_slice,
+                            &render_camera,
                             &heights,
                             fb.width(),
                             fb.height(),
@@ -336,8 +387,8 @@ fn main() {
                         termray::render_sprites(&mut fb, &projected, &rays, &tex, MAX_DEPTH);
                         windows::render_windows(
                             &mut fb,
-                            current_map,
-                            &player.camera,
+                            render_map,
+                            &render_camera,
                             &rays,
                             &projected,
                             MAX_DEPTH,
@@ -363,6 +414,7 @@ fn main() {
                                 player.camera.angle,
                                 visited_floor,
                                 reveal_all,
+                                torus_view.is_some(),
                             );
                         }
 

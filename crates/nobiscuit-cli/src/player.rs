@@ -123,6 +123,13 @@ pub struct Player {
     facing: Dir,
     motion: Motion,
     mode: PlayerMode,
+    /// (width, height) of the current floor when it wraps around
+    /// (Issue #44), set by the main loop each frame. While set, the
+    /// camera position is canonicalised modulo the map size whenever
+    /// no grid step is in flight, and a classic step whose target lies
+    /// across the seam animates toward the adjacent copy's cell centre,
+    /// so the crossing is one continuous motion.
+    pub wrap_dims: Option<(i32, i32)>,
 }
 
 impl Player {
@@ -142,6 +149,7 @@ impl Player {
             facing,
             motion: Motion::Idle,
             mode: PlayerMode::default(),
+            wrap_dims: None,
         }
     }
 
@@ -220,11 +228,30 @@ impl Player {
         let from_y = self.camera.y;
         self.grid_x = nx;
         self.grid_y = ny;
+        let (mut to_x, mut to_y) = (nx as f64 + 0.5, ny as f64 + 0.5);
+        if let Some((mw, mh)) = self.wrap_dims {
+            // Seam crossing (Issue #44): (nx, ny) is the canonical cell
+            // on the opposite edge; animate toward the adjacent copy's
+            // centre — the nearest representative — so the step moves
+            // one cell, not the whole map width. `advance` folds the
+            // position back once the step completes.
+            let (mw, mh) = (mw as f64, mh as f64);
+            if to_x - from_x < -mw / 2.0 {
+                to_x += mw;
+            } else if to_x - from_x > mw / 2.0 {
+                to_x -= mw;
+            }
+            if to_y - from_y < -mh / 2.0 {
+                to_y += mh;
+            } else if to_y - from_y > mh / 2.0 {
+                to_y -= mh;
+            }
+        }
         self.motion = Motion::Moving {
             from_x,
             from_y,
-            to_x: nx as f64 + 0.5,
-            to_y: ny as f64 + 0.5,
+            to_x,
+            to_y,
             progress: 0.0,
         };
     }
@@ -266,6 +293,21 @@ impl Player {
                 }
             }
             Motion::Idle => {}
+        }
+        // Canonicalise the position on a torus floor (Issue #44): once
+        // no grid step is in flight, fold the camera back into
+        // [0, w) × [0, h) and resync the grid position. A step in
+        // flight may legitimately sit in the adjacent copy (at most one
+        // cell past the edge) and reaches its target exactly at
+        // completion, so this never snaps the camera mid-step; running
+        // every frame covers modern free movement too.
+        if !matches!(self.motion, Motion::Moving { .. }) {
+            if let Some((mw, mh)) = self.wrap_dims {
+                self.camera.x = self.camera.x.rem_euclid(mw as f64);
+                self.camera.y = self.camera.y.rem_euclid(mh as f64);
+                self.grid_x = self.camera.x.floor() as i32;
+                self.grid_y = self.camera.y.floor() as i32;
+            }
         }
         self.camera.z = heights.floor_height_at(self.camera.x, self.camera.y) + 0.5;
     }
@@ -522,7 +564,7 @@ mod tests {
         // back to the tile the camera is actually in — otherwise
         // `World::free_move_axis` would feed the unreached target cell
         // to `resolve_move` as the crossing source.
-        let heights = NobiscuitHeightMap::new(Vec::new());
+        let heights = NobiscuitHeightMap::new(Vec::new(), 0, 0);
         let mut player = Player::new(1.5, 1.5);
         player.start_move(2, 1);
         player.advance(0.05, &heights);

@@ -19,11 +19,29 @@ use crate::maze::{ShaftOnFloor, StairEnd};
 #[derive(Clone, Default)]
 pub struct NobiscuitHeightMap {
     shafts: Vec<ShaftOnFloor>,
+    /// Floor dimensions for torus wrapping (Issue #44): the renderer
+    /// queries copies of the floor shifted by whole map widths, so cell
+    /// and corner coordinates are taken modulo the real size. Shafts
+    /// never touch the seam, so wrapping only ever lands on flat cells.
+    width: i32,
+    height: i32,
 }
 
 impl NobiscuitHeightMap {
-    pub fn new(shafts: Vec<ShaftOnFloor>) -> Self {
-        Self { shafts }
+    pub fn new(shafts: Vec<ShaftOnFloor>, width: usize, height: usize) -> Self {
+        Self {
+            shafts,
+            width: width as i32,
+            height: height as i32,
+        }
+    }
+
+    fn wrap_cell(&self, x: i32, y: i32) -> (i32, i32) {
+        if self.width > 0 && self.height > 0 {
+            (x.rem_euclid(self.width), y.rem_euclid(self.height))
+        } else {
+            (x, y)
+        }
     }
 
     /// Sampled floor height at a continuous position on this floor.
@@ -44,6 +62,7 @@ impl NobiscuitHeightMap {
     /// slope (no gap under a sunken wall, no see-over at the top) while
     /// their room-side faces stay flat.
     fn corner_height(&self, cx: i32, cy: i32) -> f64 {
+        let (cx, cy) = self.wrap_cell(cx, cy);
         for sof in &self.shafts {
             let s = &sof.shaft;
             let top_cy = s.y as i32 + 2;
@@ -72,6 +91,7 @@ impl NobiscuitHeightMap {
 
 impl HeightMap for NobiscuitHeightMap {
     fn cell_heights(&self, x: i32, y: i32) -> CornerHeights {
+        let (x, y) = self.wrap_cell(x, y);
         let nw = self.corner_height(x, y);
         let ne = self.corner_height(x + 1, y);
         let sw = self.corner_height(x, y + 1);
@@ -99,11 +119,15 @@ mod tests {
 
     #[test]
     fn lower_end_rises_foot_to_top() {
-        let hm = NobiscuitHeightMap::new(vec![ShaftOnFloor {
-            shaft: shaft(1),
-            end: StairEnd::Lower,
-            boundary: 0,
-        }]);
+        let hm = NobiscuitHeightMap::new(
+            vec![ShaftOnFloor {
+                shaft: shaft(1),
+                end: StairEnd::Lower,
+                boundary: 0,
+            }],
+            20,
+            20,
+        );
         // Foot landing (x=5) flat 0, top landing (x=10) flat 1.
         assert_eq!(hm.floor_height_at(5.5, 4.5), 0.0);
         assert_eq!(hm.floor_height_at(10.5, 4.5), 1.0);
@@ -120,22 +144,30 @@ mod tests {
 
     #[test]
     fn upper_end_is_the_same_staircase_one_floor_up() {
-        let hm = NobiscuitHeightMap::new(vec![ShaftOnFloor {
-            shaft: shaft(1),
-            end: StairEnd::Upper,
-            boundary: 0,
-        }]);
+        let hm = NobiscuitHeightMap::new(
+            vec![ShaftOnFloor {
+                shaft: shaft(1),
+                end: StairEnd::Upper,
+                boundary: 0,
+            }],
+            20,
+            20,
+        );
         assert_eq!(hm.floor_height_at(5.5, 4.5), -1.0);
         assert_eq!(hm.floor_height_at(10.5, 4.5), 0.0);
     }
 
     #[test]
     fn ring_walls_follow_the_slope_on_the_shaft_side_only() {
-        let hm = NobiscuitHeightMap::new(vec![ShaftOnFloor {
-            shaft: shaft(1),
-            end: StairEnd::Lower,
-            boundary: 0,
-        }]);
+        let hm = NobiscuitHeightMap::new(
+            vec![ShaftOnFloor {
+                shaft: shaft(1),
+                end: StairEnd::Lower,
+                boundary: 0,
+            }],
+            20,
+            20,
+        );
         // North wall row cell above a middle step (x=8, y=3): its south
         // corners (shared with the shaft) sit on the slope, its north
         // corners stay flat for the room behind it.
@@ -147,11 +179,15 @@ mod tests {
 
     #[test]
     fn foot_wall_on_the_upper_floor_spans_the_sunken_face() {
-        let hm = NobiscuitHeightMap::new(vec![ShaftOnFloor {
-            shaft: shaft(1),
-            end: StairEnd::Upper,
-            boundary: 0,
-        }]);
+        let hm = NobiscuitHeightMap::new(
+            vec![ShaftOnFloor {
+                shaft: shaft(1),
+                end: StairEnd::Upper,
+                boundary: 0,
+            }],
+            20,
+            20,
+        );
         // Foot wall column cell (x=4): east corners are the foot landing's
         // corners at -1, west corners flat 0 (never seen from the shaft).
         let ch = hm.cell_heights(4, 4);
@@ -164,28 +200,32 @@ mod tests {
         // A middle floor carries two staircases in disjoint bands; each
         // one's corner range must leave the other's cells flat, and the
         // flat floor between them must stay flat.
-        let hm = NobiscuitHeightMap::new(vec![
-            ShaftOnFloor {
-                shaft: Shaft {
-                    x: 5,
-                    y: 4,
-                    len: 4,
-                    dir: 1,
+        let hm = NobiscuitHeightMap::new(
+            vec![
+                ShaftOnFloor {
+                    shaft: Shaft {
+                        x: 5,
+                        y: 4,
+                        len: 4,
+                        dir: 1,
+                    },
+                    end: StairEnd::Upper,
+                    boundary: 0,
                 },
-                end: StairEnd::Upper,
-                boundary: 0,
-            },
-            ShaftOnFloor {
-                shaft: Shaft {
-                    x: 8,
-                    y: 12,
-                    len: 4,
-                    dir: -1,
+                ShaftOnFloor {
+                    shaft: Shaft {
+                        x: 8,
+                        y: 12,
+                        len: 4,
+                        dir: -1,
+                    },
+                    end: StairEnd::Lower,
+                    boundary: 1,
                 },
-                end: StairEnd::Lower,
-                boundary: 1,
-            },
-        ]);
+            ],
+            20,
+            20,
+        );
         // Between the two shafts: fully flat.
         assert_eq!(hm.cell_heights(7, 8).floor, [0.0; 4]);
         assert_eq!(hm.cell_heights(7, 8).ceil, [1.0; 4]);
@@ -206,11 +246,15 @@ mod tests {
 
     #[test]
     fn mirrored_shaft_rises_toward_negative_x() {
-        let hm = NobiscuitHeightMap::new(vec![ShaftOnFloor {
-            shaft: shaft(-1),
-            end: StairEnd::Lower,
-            boundary: 0,
-        }]);
+        let hm = NobiscuitHeightMap::new(
+            vec![ShaftOnFloor {
+                shaft: shaft(-1),
+                end: StairEnd::Lower,
+                boundary: 0,
+            }],
+            20,
+            20,
+        );
         // Foot landing is the eastmost column now.
         assert_eq!(hm.floor_height_at(10.5, 4.5), 0.0);
         assert_eq!(hm.floor_height_at(5.5, 4.5), 1.0);
