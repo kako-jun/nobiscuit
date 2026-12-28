@@ -225,6 +225,16 @@ All notable changes to nobiscuit are documented in this file. The format is base
   bit-identical either — only the totals coincide.
 
 ### Added
+- Comic (monochrome manga) render mode (#46): press `T` during play to
+  toggle between **Color** (default) and **Comic** (pure black-and-white
+  with six luminance-banded screentones — solid ink, sparse dots, diagonal
+  hatching, 50% halftone, light dots, and solid paper) applied as a final
+  framebuffer post-processing pass (`comic.rs`) without altering textures
+  or maze generation. The active render mode is shown in the HUD, and
+  color-dependent UI cues remain legible by shape and contrast in comic
+  mode (a `!` warning glyph beside the hunger bar at low hunger, wider
+  active floor marker, high-contrast player marker on the minimap, and
+  un-dithered bitmap text).
 - Player control modes (#12, PR #37 by @xingmangzxy, rebased onto the
   #38/#30/#33 world): press `C` during play to toggle between **Classic**
   (grid steps, 90-degree turns — the default) and **Modern** (continuous

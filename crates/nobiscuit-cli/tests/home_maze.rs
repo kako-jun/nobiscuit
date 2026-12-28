@@ -1,5 +1,7 @@
 //! Black-box geometry oracles deliberately do not use the generator's flood fill.
 #![allow(dead_code)]
+#[path = "../src/comic.rs"]
+mod comic;
 #[path = "../src/game.rs"]
 mod game;
 #[path = "../src/heights.rs"]
@@ -16,6 +18,8 @@ mod player;
 mod textures;
 #[path = "../src/tiles.rs"]
 mod tiles;
+#[path = "../src/ui.rs"]
+mod ui;
 #[path = "../src/windows.rs"]
 mod windows;
 use nobiscuit_map::NobiscuitMap;
@@ -2425,5 +2429,84 @@ fn room_blocks_form_on_planned_floors() {
                 );
             }
         }
+    }
+}
+
+/// Issue #46: comic mode renders an entire 3D scene (floor/ceiling, walls,
+/// sprites, windows, minimap, and HUD) into strictly `INK` and `PAPER` pixels
+/// with both black and white structure preserved, and displays the low-hunger
+/// `!` shape indicator independently of color.
+#[test]
+fn comic_mode_postprocess_converts_full_scene_and_preserves_ui_cues() {
+    let mut rng = StdRng::seed_from_u64(42);
+    let params = game::maze_params_from_spins(5);
+    let world = game::World::new(params.num_floors, params.width, params.height, &mut rng);
+    let (sx, sy) = world.start_position();
+    let player = player::Player::new(sx, sy);
+
+    let mut fb = Framebuffer::new(120, 72);
+    let map = world.current_map();
+    let hmap = world.current_height_map();
+    let rays = player.camera.cast_all_rays(map, fb.width(), 20.0);
+    let tex =
+        textures::NobiscuitTextures::with_floor_kinds(world.current_floor_kinds(), map.width(), 0);
+
+    termray::render_floor_ceiling(&mut fb, &rays, &tex, &hmap, &player.camera, 20.0);
+    termray::render_walls(&mut fb, &rays, &tex, &hmap, &player.camera, 20.0);
+    let projected = termray::project_sprites(
+        world.current_sprites(),
+        &player.camera,
+        &hmap,
+        fb.width(),
+        fb.height(),
+    );
+    termray::render_sprites(&mut fb, &projected, &rays, &tex, 20.0);
+    windows::render_windows(&mut fb, map, &player.camera, &rays, &projected, 20.0);
+    minimap::render_minimap(
+        &mut fb,
+        map,
+        player.camera.x,
+        player.camera.y,
+        player.camera.angle,
+        &[],
+        true,
+        false,
+        true,
+    );
+    ui::render_hunger_bar(&mut fb, 0.2, true);
+    ui::render_mode_indicator(&mut fb, comic::RenderMode::Comic.label(), true);
+    ui::render_floor_indicator(&mut fb, 1, world.floors.len(), true);
+
+    comic::apply(&mut fb);
+
+    let mut ink_count = 0usize;
+    let mut paper_count = 0usize;
+    for y in 0..fb.height() {
+        for x in 0..fb.width() {
+            let p = fb.get_pixel(x, y);
+            if p == comic::INK {
+                ink_count += 1;
+            } else if p == comic::PAPER {
+                paper_count += 1;
+            } else {
+                panic!("non-monochrome pixel at ({x},{y}): {p:?}");
+            }
+        }
+    }
+    assert!(ink_count > 0 && paper_count > 0);
+
+    // Low-hunger `!` shape indicator sits at x = 4 + 20 + 2 = 26, center col = 27, rows 4..=8.
+    let mut fb_ok = Framebuffer::new(80, 24);
+    ui::render_hunger_bar(&mut fb_ok, 0.8, true);
+    comic::apply(&mut fb_ok);
+
+    let mut fb_low = Framebuffer::new(80, 24);
+    ui::render_hunger_bar(&mut fb_low, 0.2, true);
+    comic::apply(&mut fb_low);
+
+    // The `!` glyph sets white pixels at (27, 4), (27, 5), (27, 6), (27, 8) only when hunger <= 0.3.
+    for y in [4usize, 5, 6, 8] {
+        assert_eq!(fb_low.get_pixel(27, y), comic::PAPER);
+        assert_eq!(fb_ok.get_pixel(27, y), comic::INK);
     }
 }
