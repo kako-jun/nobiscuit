@@ -639,11 +639,12 @@ fn connect_regions(
     }
 
     // Anomalies (Issue #45): rolled per floor, after the tree (so every
-    // region keeps its door entrance) and before the loop passes (so
-    // anomaly openings are extra loops — phase 1, removable by the
-    // pillar repair — and never consume the loop budget). Anchors and
-    // lines are drawn uniformly, never from position, so an anomaly
-    // cannot act as a landmark.
+    // region keeps its door entrance) and before the loop passes, so
+    // they never consume the loop budget. They keep placement phase 0
+    // (like tree edges): the pillar repair may relocate an anomaly
+    // opening within its pair but never remove it, so a rolled anomaly
+    // cannot be repaired away. Anchors and lines are drawn uniformly,
+    // never from position, so an anomaly cannot act as a landmark.
     let mut door_zone: HashSet<usize> = HashSet::new();
     let mut door_zone_edges: HashSet<usize> = HashSet::new();
     if rng.gen_bool(ANOMALY_DOOR_ZONE_CHANCE) {
@@ -651,8 +652,9 @@ fn connect_regions(
         // anchor plus every region sharing a wall with it. Every
         // still-unopened pair inside the zone is opened as a door, so
         // the zone's walls carry door after door and no window is ever
-        // mixed in (the loop passes and the forced window below both
-        // refuse edges touching the zone).
+        // mixed in. The loop passes refuse edges touching the zone,
+        // and the forced window below does too unless no other pair
+        // can carry its guarantee.
         let mut anchors: Vec<usize> = (0..region_count).collect();
         anchors.shuffle(rng);
         for anchor in anchors {
@@ -682,6 +684,8 @@ fn connect_regions(
             for &i in &internal {
                 selected[i] = true;
                 is_window[i] = false;
+                degree[edges[i].a] += 1;
+                degree[edges[i].b] += 1;
                 door_zone_edges.insert(i);
             }
             door_zone = zone;
@@ -752,6 +756,8 @@ fn connect_regions(
             for &i in &es {
                 selected[i] = true;
                 is_window[i] = true;
+                degree[edges[i].a] += 1;
+                degree[edges[i].b] += 1;
                 run_restrict.insert(i, (horizontal, line));
             }
             window_run = Some(WindowRun {
@@ -840,33 +846,16 @@ fn connect_regions(
         {
             selected[i] = true;
             forced.push(i);
-        } else if let Some(i) = edges
-            .iter()
-            .enumerate()
-            .find(|(i, e)| {
-                selected[*i]
-                    && is_window[*i]
-                    && is_interior_pair(e)
-                    && !run_restrict.contains_key(i)
-            })
-            .map(|(i, _)| i)
-            .or_else(|| {
-                edges
-                    .iter()
-                    .enumerate()
-                    .find(|(i, e)| selected[*i] && is_window[*i] && is_room_pair(e))
-                    .map(|(i, _)| i)
-            })
-        {
-            // Every room pair is already open and all of them are
-            // windows — a window run can exhaust the unopened pool on
-            // a small floor (Issue #45). Demote one window loop back
-            // to a door so the room-to-room door route survives; the
-            // demoted edge was an extra loop, so no region loses its
-            // (tree) door entrance.
-            is_window[i] = false;
-            forced.push(i);
         }
+        // If no unopened room pair exists, the selected set already
+        // decides the floor's room-pair doors: tree and zone room-pair
+        // edges are always doors (a tree room-pair edge may be
+        // seam-only, which is why the check above counts interior
+        // pairs). A demote-a-window rescue for the residual case was
+        // removed in review: instrumented sweeps over thousands of
+        // floors never reached it, and untested guarantee code is
+        // worse than the empirical result — the interior-door test
+        // sweeps pin the outcome instead.
     }
     if !edges
         .iter()
@@ -1908,23 +1897,51 @@ fn place_shaft_group(
             dir,
         }];
     }
-    // Distribute the slack over the west margin and the inner gaps so
-    // anomaly shafts are not always bunched at the same x positions.
-    let mut slack = sx_max - (sx_min + (k - 1) * step);
+    // Distribute the slack over the west margin, the inner gaps and
+    // the east margin as a uniform random composition, so every gap
+    // is exchangeable: drawing sequentially from the remainder would
+    // systematically widen the western gaps, tying the cluster's
+    // shape to its position (Issue #45's position-independence rule).
+    let slack = sx_max - (sx_min + (k - 1) * step);
+    let parts = slack_composition(slack, k + 1, rng);
     let mut out = Vec::with_capacity(k);
-    let mut x = sx_min;
-    for _ in 0..k {
-        let extra = if slack > 0 {
-            let e = rng.gen_range(0..=slack);
-            slack -= e;
-            e
-        } else {
-            0
-        };
-        x += extra;
+    let mut x = sx_min + parts[0];
+    for i in 0..k {
         out.push(Shaft { x, y, len, dir });
-        x += step;
+        if i + 1 < k {
+            x += step + parts[i + 1];
+        }
     }
+    out
+}
+
+/// Uniform random composition of `total` into `parts` non-negative
+/// parts (stars and bars): draw `parts - 1` distinct cut points from
+/// `0..total + parts - 1` and take differences, which makes every
+/// part exchangeable — no part is favoured by its position.
+fn slack_composition(total: usize, parts: usize, rng: &mut impl Rng) -> Vec<usize> {
+    if parts <= 1 {
+        return vec![total];
+    }
+    if total == 0 {
+        return vec![0; parts];
+    }
+    let n = total + parts - 1;
+    let mut pool: Vec<usize> = (0..n).collect();
+    for i in 0..parts - 1 {
+        let j = rng.gen_range(i..n);
+        pool.swap(i, j);
+    }
+    let mut cuts: Vec<usize> = pool[..parts - 1].to_vec();
+    cuts.sort_unstable();
+    let mut out = Vec::with_capacity(parts);
+    let mut prev = 0usize;
+    for (i, &c) in cuts.iter().enumerate() {
+        let cut = c - i;
+        out.push(cut - prev);
+        prev = cut;
+    }
+    out.push(total - prev);
     out
 }
 
@@ -3147,6 +3164,47 @@ mod tests {
             }
         }
         assert!(found >= 3, "window runs too rare in sweep: {found}");
+    }
+
+    /// Regression (Issue #45 review): the room-to-room door guarantee
+    /// must hold in the FINISHED map as an interior-wall door, not
+    /// just at selection time. Seed 39 at 15x13 once satisfied the
+    /// selection-time check with a seam-only pair while the flat
+    /// projection had no room-to-room door at all; reverting the
+    /// interior-pair preference in the guarantee makes this fail.
+    #[test]
+    fn door_guarantee_lands_an_interior_door() {
+        for seed in 0..60u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (map, rooms, _, corridors, _) = generate_maze_full_annotated(15, 13, &mut rng);
+            if rooms.len() < 2 {
+                continue;
+            }
+            let owner = owner_grid(&rooms, &corridors, 15, 13);
+            let mut interior_doors = 0;
+            for y in 1..12usize {
+                for x in 1..14usize {
+                    let Some(t) = map.get(x as i32, y as i32) else {
+                        continue;
+                    };
+                    if !is_door_tile(t) {
+                        continue;
+                    }
+                    for (a, b) in [
+                        (owner[(y - 1) * 15 + x], owner[(y + 1) * 15 + x]),
+                        (owner[y * 15 + x - 1], owner[y * 15 + x + 1]),
+                    ] {
+                        if a < rooms.len() && b < rooms.len() && a != b {
+                            interior_doors += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                interior_doors >= 1,
+                "seed {seed}: finished floor has no interior room-to-room door"
+            );
+        }
     }
 
     /// Issue #45 distribution: anomalies stay occasional (the rates
