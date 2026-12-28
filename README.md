@@ -20,7 +20,9 @@ Inspired by Doraemon's "Home Maze" episode — wander through an endless house, 
   solid decorative shoji placed as continuous runs along a wall
 - Role-based furniture sprites (TV, desk, tansu chest, fridge) and an indoor
   warm off-white ceiling
-- Connected stairs and a fixed final goal floor
+- Real staircases: a landing-steps-landing run reserved at the same (x, y) on both
+  floors of a boundary, with sloped floors via a HeightMap — you walk up and down,
+  turning back mid-flight works, and the goal floor is generated around its stairwell
 - Biscuit sprites with hunger system
 - Semi-transparent minimap overlay
 - Floor indicator HUD

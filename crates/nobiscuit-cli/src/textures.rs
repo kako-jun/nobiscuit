@@ -8,8 +8,7 @@ use std::rc::Rc;
 use termray::{Color, FloorTexturer, HitSide, SpriteArt, SpriteDef, TileType, WallTexturer};
 
 use crate::game::{
-    SPRITE_BISCUIT, SPRITE_DESK, SPRITE_FRIDGE, SPRITE_GOAL, SPRITE_STAIRS_DOWN, SPRITE_STAIRS_UP,
-    SPRITE_TANSU, SPRITE_TV,
+    SPRITE_BISCUIT, SPRITE_DESK, SPRITE_FRIDGE, SPRITE_GOAL, SPRITE_TANSU, SPRITE_TV,
 };
 use crate::tiles::{
     FloorKind, TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_SHOJI,
@@ -466,18 +465,6 @@ static GOAL_DEF: SpriteDef = SpriteDef {
     float_offset_scale: 1.0 / 3.0,
 };
 
-static STAIRS_UP_DEF: SpriteDef = SpriteDef {
-    pattern: &["..##..", ".####.", "######", "..##..", "..##..", "..##.."],
-    height_scale: 0.3,
-    float_offset_scale: 0.0,
-};
-
-static STAIRS_DOWN_DEF: SpriteDef = SpriteDef {
-    pattern: &["..##..", "..##..", "..##..", "######", ".####.", "..##.."],
-    height_scale: 0.3,
-    float_offset_scale: 0.0,
-};
-
 static DESK_DEF: SpriteDef = SpriteDef {
     pattern: &[
         "..####..", ".######.", "########", "#......#", "#.####.#", "#.#..#.#", "#.#..#.#",
@@ -521,8 +508,6 @@ impl SpriteArt for NobiscuitTextures {
         Some(match sprite_type {
             SPRITE_BISCUIT => &BISCUIT_DEF,
             SPRITE_GOAL => &GOAL_DEF,
-            SPRITE_STAIRS_UP => &STAIRS_UP_DEF,
-            SPRITE_STAIRS_DOWN => &STAIRS_DOWN_DEF,
             SPRITE_DESK => &DESK_DEF,
             SPRITE_TANSU => &TANSU_DEF,
             SPRITE_TV => &TV_DEF,
@@ -535,8 +520,6 @@ impl SpriteArt for NobiscuitTextures {
         match sprite_type {
             SPRITE_BISCUIT => Color::rgb(220, 180, 80),
             SPRITE_GOAL => Color::rgb(50, 220, 50),
-            SPRITE_STAIRS_UP => Color::rgb(200, 150, 50),
-            SPRITE_STAIRS_DOWN => Color::rgb(150, 100, 30),
             SPRITE_DESK => Color::rgb(140, 100, 60),
             SPRITE_TANSU => Color::rgb(110, 75, 45),
             SPRITE_TV => Color::rgb(60, 60, 70),

@@ -6,8 +6,9 @@ use crate::tiles::{
     TILE_GOAL, TILE_SHOJI, TILE_STAIRS_DOWN, TILE_STAIRS_UP, TILE_VOID, TILE_WALL, TILE_WINDOW,
     TILE_WINDOW_PASS, TileType,
 };
-use rand::Rng;
+use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, VecDeque};
 
 const PLAYER_START: (usize, usize) = (1, 1);
@@ -837,38 +838,477 @@ fn seal_void_boundaries(map: &mut NobiscuitMap, width: usize, height: usize) {
     }
 }
 
-/// Fixed top-floor template: descend-stairs → short vertical corridor → fusuma →
-/// Nobita's room with the GOAL in the center. Sized 11×11 so it fits the minimum
-/// 15×13 maze; stamped centered, the rest of the floor is VOID.
-const GOAL_TEMPLATE: [&str; 11] = [
-    "###########",
-    "#VVVVVVVVV#",
-    "#V#######V#",
-    "#V#.....#V#",
-    "#V#..G..#V#",
-    "#V#.....#V#",
-    "#V###F###V#",
-    "#V###.###V#",
-    "#V###D###V#",
-    "#VVVVVVVVV#",
-    "###########",
-];
+/// Which end of a floor boundary a floor sits on (Issue #30): the lower
+/// floor's staircase rises from its floor level (height 0 → 1); the upper
+/// floor holds the same physical staircase descending from its level
+/// (height 0 → −1 in its local frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StairEnd {
+    Lower,
+    Upper,
+}
 
-/// Build the fixed goal floor for the top level.
-///
-/// The generated BSP path is skipped: the whole interior becomes VOID and the template
-/// is stamped in the center. STAIRS_UP is never placed (this is the top floor).
-fn generate_goal_floor(width: usize, height: usize) -> NobiscuitMap {
+/// A real staircase (Issue #30), replacing the old touch-to-teleport stair
+/// tiles. The footprint is a straight run two rows high: a foot landing,
+/// `len` step columns and a top landing. The SAME rectangle, at the same
+/// (x, y) with the same direction, exists on both floors of a boundary —
+/// stairs connect only to stairs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shaft {
+    /// Westmost column of the footprint.
+    pub x: usize,
+    /// Northmost row of the footprint (it is two rows high).
+    pub y: usize,
+    /// Number of step columns between the two landings.
+    pub len: usize,
+    /// +1 when the staircase ascends toward +x, −1 toward −x.
+    pub dir: i32,
+}
+
+impl Shaft {
+    /// Footprint width in columns: foot landing + steps + top landing.
+    pub fn cols(&self) -> usize {
+        self.len + 2
+    }
+    pub fn max_x(&self) -> usize {
+        self.x + self.cols() - 1
+    }
+    pub fn contains(&self, x: usize, y: usize) -> bool {
+        x >= self.x && x <= self.max_x() && (y == self.y || y == self.y + 1)
+    }
+    /// Column of the foot landing (where the climb starts).
+    pub fn foot_col(&self) -> usize {
+        if self.dir >= 0 { self.x } else { self.max_x() }
+    }
+    /// Column of the top landing (where the climb arrives).
+    pub fn top_col(&self) -> usize {
+        if self.dir >= 0 { self.max_x() } else { self.x }
+    }
+    /// Wall column just beyond the foot landing, on the entry side.
+    pub fn foot_wall_col(&self) -> usize {
+        (self.foot_col() as i32 - self.dir) as usize
+    }
+    /// Wall column just beyond the top landing, on the exit side.
+    pub fn top_wall_col(&self) -> usize {
+        (self.top_col() as i32 + self.dir) as usize
+    }
+}
+
+/// A boundary staircase as seen from one of its two floors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaftOnFloor {
+    pub shaft: Shaft,
+    pub end: StairEnd,
+    /// Index of the boundary (between floor `boundary` and `boundary + 1`).
+    pub boundary: usize,
+}
+
+/// Horizontal band kinds in a world plan. All floors of a world share the
+/// same band rows, the way a real house stacks its floor bands; only the
+/// column segmentation, roles and corridor span vary per floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BandKind {
+    Rooms,
+    Corridor,
+    /// Band reserved for the staircase of boundaries with `boundary % 2 == slot`.
+    ShaftSlot(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BandPlan {
+    /// Interior start row of the band.
+    pub y: usize,
+    /// Interior height of the band.
+    pub h: usize,
+    pub kind: BandKind,
+}
+
+/// The world-level stair plan (Issue #30): decided before any floor is
+/// generated, so adjacent floors agree on where their shared staircase is.
+pub struct WorldPlan {
+    pub bands: Vec<BandPlan>,
+    /// One staircase per floor boundary, indexed by boundary.
+    pub shafts: Vec<Shaft>,
+    pub num_floors: usize,
+}
+
+impl WorldPlan {
+    pub fn new(width: usize, height: usize, num_floors: usize, rng: &mut impl Rng) -> Self {
+        let bands = compose_bands(width, height, num_floors, rng);
+        let len = if width >= 21 { 4 } else { 2 };
+        // The entry-side segment beside a staircase needs room for a real
+        // room (interior >= 3), so the shaft never starts west of x=5.
+        let sx_min = 5;
+        let sx_max = width.saturating_sub(len + 7).max(sx_min);
+        let slot_y = |slot: usize| {
+            bands
+                .iter()
+                .find(|b| b.kind == BandKind::ShaftSlot(slot))
+                .map(|b| b.y)
+        };
+        let mut shafts = Vec::new();
+        for b in 0..num_floors.saturating_sub(1) {
+            let Some(y) = slot_y(b % 2) else {
+                break; // slot band was dropped on a degenerate floor size
+            };
+            let (dir, sx) = if b == num_floors - 2 {
+                // The goal boundary: the goal floor needs corridor + door +
+                // room beyond the top landing, so keep the shaft west and
+                // always ascending eastward.
+                let gmax = width.saturating_sub(len + 9).max(sx_min).min(sx_max);
+                (1, rng.gen_range(sx_min..=gmax))
+            } else {
+                (
+                    if rng.gen_bool(0.5) { 1 } else { -1 },
+                    rng.gen_range(sx_min..=sx_max),
+                )
+            };
+            shafts.push(Shaft { x: sx, y, len, dir });
+        }
+        Self {
+            bands,
+            shafts,
+            num_floors,
+        }
+    }
+
+    /// Fixed plan for the standalone `generate_floor` entry point, whose
+    /// separate calls cannot share a rng stream. Floors generated this way
+    /// are individually valid; cross-floor footprint identity is a property
+    /// of worlds built through `World::new`, which uses one shared plan.
+    pub fn deterministic(width: usize, height: usize, num_floors: usize) -> Self {
+        let mut rng = StdRng::seed_from_u64(0x30);
+        Self::new(width, height, num_floors, &mut rng)
+    }
+
+    /// The staircases touching `floor`: the one from the floor below
+    /// (this floor is its upper end) and the one to the floor above
+    /// (this floor is its lower end).
+    pub fn shafts_for_floor(&self, floor: usize) -> Vec<ShaftOnFloor> {
+        let mut out = Vec::new();
+        if floor > 0 {
+            if let Some(&shaft) = self.shafts.get(floor - 1) {
+                out.push(ShaftOnFloor {
+                    shaft,
+                    end: StairEnd::Upper,
+                    boundary: floor - 1,
+                });
+            }
+        }
+        if floor + 1 < self.num_floors {
+            if let Some(&shaft) = self.shafts.get(floor) {
+                out.push(ShaftOnFloor {
+                    shaft,
+                    end: StairEnd::Lower,
+                    boundary: floor,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Compose the shared band rows of a world: room bands (pitch 4–5), a
+/// width-2 corridor band and up to two staircase bands (pitch 3 each).
+/// Band 0 is always a room band so the spawn room stays a room.
+fn compose_bands(
+    width: usize,
+    height: usize,
+    num_floors: usize,
+    rng: &mut impl Rng,
+) -> Vec<BandPlan> {
+    let total = height.saturating_sub(1);
+    let mut want_corridor = width >= 13 && height >= 13;
+    let mut slots = if num_floors >= 2 { 2 } else { 0 };
+    // Shrink the special bands until at least one room band fits.
+    while slots + usize::from(want_corridor) > 0
+        && total < 3 * (slots + usize::from(want_corridor)) + 3
+    {
+        if want_corridor {
+            want_corridor = false;
+        } else {
+            slots -= 1;
+        }
+    }
+    let specials = slots + usize::from(want_corridor);
+    let rem = total.saturating_sub(3 * specials);
+    let mut room_pitches = compose(rem, &[4, 5], rng)
+        .or_else(|| compose(rem, &[3, 4, 5], rng))
+        .unwrap_or_else(|| vec![rem.max(1)]);
+    if room_pitches.is_empty() {
+        room_pitches.push(rem.max(1));
+    }
+    let mut kinds: Vec<BandKind> = room_pitches.iter().map(|_| BandKind::Rooms).collect();
+    let mut special_kinds: Vec<BandKind> = (0..slots).map(BandKind::ShaftSlot).collect();
+    if want_corridor {
+        special_kinds.push(BandKind::Corridor);
+    }
+    for kind in special_kinds {
+        let idx = if kinds.len() <= 1 {
+            kinds.len()
+        } else {
+            rng.gen_range(1..=kinds.len())
+        };
+        kinds.insert(idx, kind);
+    }
+    let mut bands = Vec::new();
+    let mut y = 1usize;
+    let mut room_iter = room_pitches.iter();
+    for kind in kinds {
+        let pitch = match kind {
+            BandKind::Rooms => *room_iter.next().unwrap_or(&4),
+            _ => 3,
+        };
+        bands.push(BandPlan {
+            y,
+            h: pitch - 1,
+            kind,
+        });
+        y += pitch;
+    }
+    if bands.first().is_some_and(|b| b.kind != BandKind::Rooms) {
+        if let Some(pos) = bands.iter().position(|b| b.kind == BandKind::Rooms) {
+            bands.swap(0, pos);
+            // Interior rows must stay in order after the swap.
+            let mut y = 1usize;
+            for b in &mut bands {
+                let pitch = b.h + 1;
+                b.y = y;
+                y += pitch;
+            }
+        }
+    }
+    bands
+}
+
+/// Fill the interior columns `x0..=x1` of one band with rooms segmented
+/// into the usual width band. Spans narrower than a normal room (beside a
+/// staircase on a small floor) become a single narrow room.
+fn segment_rooms(
+    x0: usize,
+    x1: usize,
+    y: usize,
+    h: usize,
+    rooms: &mut Vec<Room>,
+    rng: &mut impl Rng,
+) {
+    if x1 < x0 {
+        return;
+    }
+    let span = x1 - x0 + 1;
+    if span < 3 {
+        rooms.push(Room {
+            x: x0,
+            y,
+            w: span,
+            h,
+            role: RoomRole::Bedroom,
+        });
+        return;
+    }
+    let pitches = compose(span + 1, &[4, 5, 6], rng).unwrap_or_else(|| vec![span + 1]);
+    let mut cur = x0;
+    for p in pitches {
+        rooms.push(Room {
+            x: cur,
+            y,
+            w: p - 1,
+            h,
+            role: RoomRole::Bedroom,
+        });
+        cur += p;
+    }
+}
+
+/// The staircase band: the shaft run itself, plus rooms on ONE side. The
+/// entry side (foot side for the lower floor, top side for the upper
+/// floor) holds rooms; the other side stays solid wall, sealing the shaft.
+/// Exception: when a neighbouring band is also a staircase band, rooms go
+/// on BOTH sides — the plain side of the neighbouring shaft is dead wall
+/// fill, so a one-sided segment room facing it could never connect.
+fn build_shaft_band(
+    width: usize,
+    band: &BandPlan,
+    sof: &ShaftOnFloor,
+    rooms: &mut Vec<Room>,
+    rng: &mut impl Rng,
+    rooms_both_sides: bool,
+) {
+    let s = &sof.shaft;
+    // Foot side is west when ascending +x. The lower floor enters at the
+    // foot; the upper floor exits at the top (the opposite side).
+    let room_is_west = matches!(
+        (sof.end, s.dir >= 0),
+        (StairEnd::Lower, true) | (StairEnd::Upper, false)
+    );
+    if room_is_west || rooms_both_sides {
+        segment_rooms(1, s.x.saturating_sub(2), band.y, band.h, rooms, rng);
+    }
+    if !room_is_west || rooms_both_sides {
+        segment_rooms(s.max_x() + 2, width - 2, band.y, band.h, rooms, rng);
+    }
+}
+
+/// Generate one ordinary floor from the world plan: shared bands, the
+/// floor's staircases stamped as walkable runs, openings only on each
+/// staircase's entry side. The staircase cells themselves are left out of
+/// the connection graph (owner = none): stairs connect only to stairs,
+/// through the open entry at their foot/top — never through a door or
+/// window in a side wall.
+fn generate_planned_floor(
+    width: usize,
+    height: usize,
+    bands: &[BandPlan],
+    floor_shafts: &[ShaftOnFloor],
+    rng: &mut impl Rng,
+) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>) {
+    let mut map = NobiscuitMap::new(width, height);
+    let mut rooms: Vec<Room> = Vec::new();
+    let mut corridor: Option<Room> = None;
+
+    for (band_idx, band) in bands.iter().enumerate() {
+        match band.kind {
+            BandKind::Rooms => {
+                segment_rooms(1, width - 2, band.y, band.h, &mut rooms, rng);
+            }
+            BandKind::Corridor => {
+                let col_pitches =
+                    compose(width - 1, &[4, 5, 6], rng).unwrap_or_else(|| vec![width - 1]);
+                let starts = |pitches: &[usize]| -> Vec<usize> {
+                    let mut out = Vec::with_capacity(pitches.len());
+                    let mut cur = 1usize;
+                    for &p in pitches {
+                        out.push(cur);
+                        cur += p;
+                    }
+                    out
+                };
+                let col_x = starts(&col_pitches);
+                let nseg = col_pitches.len();
+                let (first, last) = if nseg >= 3 {
+                    let len = (nseg * 2 / 3).max(2).min(nseg - 1);
+                    let mut start = rng.gen_range(0..=(nseg - len));
+                    let mut end = start + len - 1;
+                    let span_len =
+                        |a: usize, b: usize| col_pitches[a..=b].iter().sum::<usize>() - 1;
+                    while span_len(start, end) < 8 && end - start + 1 < nseg - 1 {
+                        if end + 1 < nseg {
+                            end += 1;
+                        } else if start > 0 {
+                            start -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    (start, end)
+                } else {
+                    (0, nseg - 1)
+                };
+                for (seg, &pitch_w) in col_pitches.iter().enumerate() {
+                    if seg == first {
+                        let w: usize = col_pitches[first..=last].iter().sum::<usize>() - 1;
+                        corridor = Some(Room {
+                            x: col_x[first],
+                            y: band.y,
+                            w,
+                            h: band.h,
+                            role: RoomRole::Bedroom,
+                        });
+                    }
+                    if (first..=last).contains(&seg) {
+                        continue;
+                    }
+                    rooms.push(Room {
+                        x: col_x[seg],
+                        y: band.y,
+                        w: pitch_w - 1,
+                        h: band.h,
+                        role: RoomRole::Bedroom,
+                    });
+                }
+            }
+            BandKind::ShaftSlot(slot) => {
+                match floor_shafts.iter().find(|sof| sof.boundary % 2 == slot) {
+                    Some(sof) => {
+                        let touches_shaft_band = [band_idx.checked_sub(1), Some(band_idx + 1)]
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|i| bands.get(i))
+                            .any(|b| matches!(b.kind, BandKind::ShaftSlot(_)));
+                        build_shaft_band(width, band, sof, &mut rooms, rng, touches_shaft_band);
+                    }
+                    None => segment_rooms(1, width - 2, band.y, band.h, &mut rooms, rng),
+                }
+            }
+        }
+    }
+
+    assign_roles(&mut rooms, rng);
+    let corridor_id = corridor.map(|_| rooms.len());
+    let mut owner = vec![usize::MAX; width * height];
+    for (i, r) in rooms.iter().chain(corridor.iter()).enumerate() {
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                owner[y * width + x] = i;
+                map.set(x, y, TILE_EMPTY);
+            }
+        }
+    }
+    // Stamp the staircases and their entry openings (north row only; the
+    // south row's wall cell keeps the shaft enclosed from the side).
+    for sof in floor_shafts {
+        let s = &sof.shaft;
+        let tile = match sof.end {
+            StairEnd::Lower => TILE_STAIRS_UP,
+            StairEnd::Upper => TILE_STAIRS_DOWN,
+        };
+        for cy in s.y..=s.y + 1 {
+            for cx in s.x..=s.max_x() {
+                map.set(cx, cy, tile);
+            }
+        }
+        let open_x = match sof.end {
+            StairEnd::Lower => s.foot_wall_col(),
+            StairEnd::Upper => s.top_wall_col(),
+        };
+        map.set(open_x, s.y, TILE_EMPTY);
+    }
+    connect_regions(&mut map, &rooms, &owner, corridor_id, rng);
+    decorate_walls(&mut map, &owner, rng);
+
+    let mut kinds = vec![FloorKind::Wood; width * height];
+    for r in &rooms {
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                kinds[y * width + x] = r.role.floor_kind();
+            }
+        }
+    }
+    for sof in floor_shafts {
+        let s = &sof.shaft;
+        for cy in s.y..=s.y + 1 {
+            for cx in s.x..=s.max_x() {
+                kinds[cy * width + cx] = FloorKind::Wood;
+            }
+        }
+    }
+    (map, rooms, kinds)
+}
+
+/// Build the goal floor for the top level around its boundary staircase:
+/// the descending stairwell run, a short corridor through the top
+/// landing's exit, a fusuma, and Nobita's room with the GOAL in the
+/// center. The rest of the floor is VOID, sealed with walls.
+fn generate_goal_floor(
+    width: usize,
+    height: usize,
+    shaft: &Shaft,
+) -> (NobiscuitMap, Vec<ShaftOnFloor>) {
     debug_assert!(
         width % 2 == 1 && height % 2 == 1,
         "maze dimensions must be odd"
     );
-    debug_assert!(
-        width >= GOAL_TEMPLATE[0].len() && height >= GOAL_TEMPLATE.len(),
-        "goal floor must fit the {}x{} template",
-        GOAL_TEMPLATE[0].len(),
-        GOAL_TEMPLATE.len()
-    );
+    debug_assert!(shaft.dir >= 0, "goal staircases always ascend eastward");
     let mut map = NobiscuitMap::new(width, height);
 
     // Interior VOID (outer ring stays WALL from NobiscuitMap::new).
@@ -878,97 +1318,125 @@ fn generate_goal_floor(width: usize, height: usize) -> NobiscuitMap {
         }
     }
 
-    let th = GOAL_TEMPLATE.len().min(height);
-    let tw = GOAL_TEMPLATE[0].len().min(width);
-    let start_x = (width - tw) / 2;
-    let start_y = (height - th) / 2;
-
-    for (cy, row) in GOAL_TEMPLATE.iter().enumerate().take(th) {
-        for (cx, ch) in row.bytes().enumerate().take(tw) {
-            let tile = match ch {
-                b'#' => TILE_WALL,
-                b'V' => TILE_VOID,
-                b'.' => TILE_EMPTY,
-                b'G' => TILE_GOAL,
-                b'F' => TILE_DOOR_FUSUMA,
-                b'D' => TILE_STAIRS_DOWN,
-                _ => TILE_WALL,
-            };
-            map.set(start_x + cx, start_y + cy, tile);
+    let s = shaft;
+    for cy in s.y..=s.y + 1 {
+        for cx in s.x..=s.max_x() {
+            map.set(cx, cy, TILE_STAIRS_DOWN);
         }
     }
+    // Exit opening beyond the top landing, then corridor, fusuma, room.
+    let open_x = s.max_x() + 1;
+    map.set(open_x, s.y, TILE_EMPTY);
+    let avail = (width - 2).saturating_sub(open_x + 1) + 1;
+    // East of the opening the layout needs at least a corridor cell, the
+    // fusuma and a minimal room before the outer wall. Below that the
+    // writes would fall on/behind the outer wall and the GOAL would be
+    // dropped silently (NobiscuitMap::set ignores out-of-bounds), so
+    // fail loudly on sub-minimum widths instead.
+    assert!(
+        avail >= 4,
+        "goal floor too narrow: width {width}, stairwell ends at x={}",
+        s.max_x()
+    );
+    let corridor_len = if avail >= 2 + 1 + 5 { 2 } else { 1 };
+    let room_w = avail.saturating_sub(corridor_len + 1).max(1);
+    for cy in s.y..=s.y + 1 {
+        for cx in open_x + 1..open_x + 1 + corridor_len {
+            map.set(cx, cy, TILE_EMPTY);
+        }
+    }
+    let door_x = open_x + corridor_len + 1;
+    map.set(door_x, s.y, TILE_DOOR_FUSUMA);
+    map.set(door_x, s.y + 1, TILE_WALL);
+    let room_x = door_x + 1;
+    let room_y = s.y.saturating_sub(1).max(1);
+    for cy in room_y..room_y + 3 {
+        for cx in room_x..room_x + room_w {
+            map.set(cx, cy, TILE_EMPTY);
+        }
+    }
+    map.set(room_x + room_w / 2, s.y, TILE_GOAL);
 
-    // Seal VOID cells adjacent to walkable cells (same invariant as generate_floor).
-    // The template's STAIRS_DOWN sits directly above a VOID row; without this the
-    // walkable stair foot would border VOID and render as a black leak in rays.
+    // Seal VOID cells adjacent to walkable cells so the stair foot and
+    // room walls never leak black VOID into the rays.
     seal_void_boundaries(&mut map, width, height);
 
-    map
+    (
+        map,
+        vec![ShaftOnFloor {
+            shaft: *s,
+            end: StairEnd::Upper,
+            boundary: 0,
+        }],
+    )
 }
 
+/// Generate one floor of a world from its shared plan (Issue #30).
 /// Ordinary floors are connected by construction. Connectivity is verified
 /// in ALL builds (not just debug): if a generated floor ever fails the
 /// flood fill, the rng stream has advanced, so regenerating produces a
-/// different plan with the next seed state instead of shipping a broken
-/// floor (Issue #38).
+/// different layout with the next seed state instead of shipping a broken
+/// floor (Issue #38). The plan (bands and staircases) is fixed across
+/// retries — only the per-floor layout details are redrawn.
 pub fn generate_floor_full(
     width: usize,
     height: usize,
     floor_index: usize,
     total_floors: usize,
+    plan: &WorldPlan,
     rng: &mut impl Rng,
-) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>) {
+) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>, Vec<ShaftOnFloor>) {
     if floor_index == total_floors - 1 && total_floors > 0 {
-        let map = generate_goal_floor(width, height);
-        return (map, Vec::new(), vec![FloorKind::Tatami; width * height]);
-    }
-    for _attempt in 0..100 {
-        let (mut map, rooms, kinds) = generate_maze_full(width, height, rng);
-        let mut in_room = vec![false; width * height];
-        for r in &rooms {
-            for y in r.y..r.y + r.h {
-                for x in r.x..r.x + r.w {
-                    in_room[y * width + x] = true;
-                }
+        // The goal floor is built around its boundary staircase. A
+        // one-floor world has no boundary: its staircase is a virtual one
+        // on the west side, and the start is its top landing.
+        let shaft = if total_floors == 1 {
+            Shaft {
+                x: 2,
+                y: (height / 2).saturating_sub(1).max(1),
+                len: if width >= 21 { 4 } else { 2 },
+                dir: 1,
             }
-        }
-        let mut empty = Vec::new();
-        let mut hallway = Vec::new();
-        for y in 1..height - 1 {
-            for x in 1..width - 1 {
-                if (x, y) == PLAYER_START || map.get(x as i32, y as i32) != Some(TILE_EMPTY) {
-                    continue;
-                }
-                empty.push((x, y));
-                if !in_room[y * width + x] {
-                    hallway.push((x, y));
-                }
-            }
-        }
-        let candidates = if hallway.len() >= 2 {
-            &mut hallway
         } else {
-            &mut empty
+            // The goal floor MUST be built around the same shaft as the
+            // top ordinary floor's up-staircase. Substituting any other
+            // shaft would silently desync the two floors and make the
+            // world unwinnable, so fail loudly instead.
+            plan.shafts
+                .get(floor_index - 1)
+                .copied()
+                .expect("world plan must contain the top boundary shaft for the goal floor")
         };
-        candidates.shuffle(rng);
-        if floor_index > 0 {
-            if let Some((x, y)) = candidates.pop() {
-                map.set(x, y, TILE_STAIRS_DOWN);
+        let (map, mut shafts) = generate_goal_floor(width, height, &shaft);
+        shafts[0].boundary = floor_index.saturating_sub(1);
+        let mut kinds = vec![FloorKind::Tatami; width * height];
+        for cy in shaft.y..=shaft.y + 1 {
+            for cx in shaft.x..=shaft.max_x() {
+                kinds[cy * width + cx] = FloorKind::Wood;
+            }
+            for cx in shaft.max_x() + 1..width - 1 {
+                if map.get(cx as i32, cy as i32) == Some(TILE_EMPTY) {
+                    kinds[cy * width + cx] = FloorKind::Wood;
+                }
             }
         }
-        if let Some((x, y)) = candidates.pop() {
-            map.set(x, y, TILE_STAIRS_UP);
-        }
+        return (map, Vec::new(), kinds, shafts);
+    }
+    let floor_shafts = plan.shafts_for_floor(floor_index);
+    for _attempt in 0..100 {
+        let (map, rooms, kinds) =
+            generate_planned_floor(width, height, &plan.bands, &floor_shafts, rng);
         if verify_connectivity(&map, width, height) {
-            return (map, rooms, kinds);
+            return (map, rooms, kinds, floor_shafts);
         }
         // Fall through and regenerate: rng state has advanced, so the next
-        // attempt is a different plan (seed-advance fallback).
+        // attempt is a different layout (seed-advance fallback).
     }
     unreachable!("house plan generation could not produce a connected floor in 100 attempts")
 }
 
 /// Simple entry point kept for tests and tooling; see `generate_maze`.
+/// Uses a deterministic world plan (see `WorldPlan::deterministic`).
 #[allow(dead_code)]
 pub fn generate_floor(
     width: usize,
@@ -977,7 +1445,15 @@ pub fn generate_floor(
     total_floors: usize,
     rng: &mut impl Rng,
 ) -> NobiscuitMap {
-    generate_floor_full(width, height, floor_index, total_floors, rng).0
+    generate_floor_full(
+        width,
+        height,
+        floor_index,
+        total_floors,
+        &WorldPlan::deterministic(width, height, total_floors),
+        rng,
+    )
+    .0
 }
 
 #[cfg(test)]

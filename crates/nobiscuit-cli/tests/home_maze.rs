@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 #[path = "../src/game.rs"]
 mod game;
+#[path = "../src/heights.rs"]
+mod heights;
 #[path = "../src/maze.rs"]
 mod maze;
 #[path = "../src/nobiscuit_map.rs"]
@@ -275,12 +277,39 @@ fn world_items_and_stairs_reachable() {
                         "item unreachable seed={seed} {w}x{h} floor={i}"
                     );
                 }
+                // Staircases are footprints now (Issue #30): the stair
+                // tiles on a floor are exactly the cells of its shafts —
+                // an up-run for each boundary below the top floor, a
+                // down-run for each boundary above the ground floor.
+                let shaft_area = |end: maze::StairEnd| {
+                    f.shafts
+                        .iter()
+                        .filter(|s| s.end == end)
+                        .map(|s| s.shaft.cols() * 2)
+                        .sum::<usize>()
+                };
                 for (t, count) in [
-                    (TILE_STAIRS_UP, usize::from(i < 2)),
-                    (TILE_STAIRS_DOWN, usize::from(i > 0)),
+                    (TILE_STAIRS_UP, shaft_area(maze::StairEnd::Lower)),
+                    (TILE_STAIRS_DOWN, shaft_area(maze::StairEnd::Upper)),
                     (TILE_GOAL, usize::from(i == 2)),
                 ] {
-                    assert_eq!(all.iter().filter(|&&v| v == t).count(), count);
+                    assert_eq!(
+                        all.iter().filter(|&&v| v == t).count(),
+                        count,
+                        "stair footprint mismatch seed={seed} {w}x{h} floor={i}"
+                    );
+                }
+                if i < 2 {
+                    assert!(
+                        shaft_area(maze::StairEnd::Lower) > 0,
+                        "no up staircase floor={i}"
+                    );
+                }
+                if i > 0 {
+                    assert!(
+                        shaft_area(maze::StairEnd::Upper) > 0,
+                        "no down staircase floor={i}"
+                    );
                 }
                 assert!(
                     l.iter()
@@ -596,6 +625,7 @@ fn doors_close_at_distance_three_while_windows_remain_open() {
             map: m,
             sprites: vec![],
             floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            shafts: vec![],
         }],
         current_floor: 0,
     };
@@ -612,21 +642,195 @@ fn doors_close_at_distance_three_while_windows_remain_open() {
         assert_eq!(world.current_map().get(4, 4), Some(TILE_WINDOW_PASS));
     }
 }
+/// Issue #30 oracles, replacing the old teleport-landing test: stairs are
+/// shared footprints, floor movement is position-driven through
+/// `World::resolve_move`, and a walk up a staircase and back down returns
+/// to the exact start cell and floor.
 #[test]
-fn stair_transitions_land_on_reachable_matching_stairs() {
-    let mut world = game::World::new(3, 25, 19, &mut StdRng::seed_from_u64(42));
-    for (target, dir, tile) in [
-        (1, game::StairDirection::Up, TILE_STAIRS_DOWN),
-        (2, game::StairDirection::Up, TILE_STAIRS_DOWN),
-        (1, game::StairDirection::Down, TILE_STAIRS_UP),
-        (0, game::StairDirection::Down, TILE_STAIRS_UP),
-    ] {
-        let (x, y) = world.change_floor(target, dir);
-        assert_eq!(world.current_map().get(x as i32, y as i32), Some(tile));
-        let l = labels(world.current_map(), true);
-        let id = l[y as usize * 25 + x as usize];
-        assert_ne!(id, usize::MAX);
-        assert!(l.iter().filter(|&&v| v != usize::MAX).all(|&v| v == id));
+fn stairwell_footprints_match_across_floors() {
+    for seed in [0, 7, 42] {
+        let world = game::World::new(4, 31, 25, &mut StdRng::seed_from_u64(seed));
+        for f in 0..3 {
+            let lower = world.floors[f]
+                .shafts
+                .iter()
+                .find(|s| s.end == maze::StairEnd::Lower)
+                .unwrap_or_else(|| panic!("floor {f} has no up staircase seed={seed}"));
+            let upper = world.floors[f + 1]
+                .shafts
+                .iter()
+                .find(|s| s.end == maze::StairEnd::Upper)
+                .unwrap_or_else(|| panic!("floor {} has no down staircase seed={seed}", f + 1));
+            assert_eq!(
+                lower.shaft, upper.shaft,
+                "boundary {f} footprint differs across floors seed={seed}"
+            );
+            assert_eq!(lower.boundary, f);
+            assert_eq!(upper.boundary, f);
+        }
+        // Heights are continuous across the boundary: the top landing is
+        // height 1 on the lower floor and height 0 on the upper floor,
+        // the foot landing 0 and -1.
+        for f in 0..3 {
+            let s = world.floors[f]
+                .shafts
+                .iter()
+                .find(|s| s.end == maze::StairEnd::Lower)
+                .unwrap()
+                .shaft;
+            let below = world.height_map(f);
+            let above = world.height_map(f + 1);
+            let (fx, tx) = (s.foot_col() as f64 + 0.5, s.top_col() as f64 + 0.5);
+            let y = s.y as f64 + 0.5;
+            assert_eq!(below.floor_height_at(fx, y), 0.0, "seed={seed} floor={f}");
+            assert_eq!(below.floor_height_at(tx, y), 1.0, "seed={seed} floor={f}");
+            assert_eq!(above.floor_height_at(fx, y), -1.0, "seed={seed} floor={f}");
+            assert_eq!(above.floor_height_at(tx, y), 0.0, "seed={seed} floor={f}");
+        }
+    }
+}
+
+#[test]
+fn stair_round_trip_via_resolve_move() {
+    let mut world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(42));
+    let s = world.floors[0]
+        .shafts
+        .iter()
+        .find(|s| s.end == maze::StairEnd::Lower)
+        .unwrap()
+        .shaft;
+    let d = s.dir;
+    let y = s.y as i32;
+    // Entry room cell -> foot opening -> foot landing -> steps -> top
+    // landing -> (cross) top opening -> exit room cell, and back.
+    let entry = (s.foot_col() as i32 - 2 * d, y);
+    let exit = (s.top_col() as i32 + 2 * d, y);
+    let mut pos = (0usize, entry.0, entry.1);
+    let mut transitions = 0;
+    for _ in 0..s.len + 8 {
+        if pos == (1, exit.0, exit.1) {
+            break;
+        }
+        world.current_floor = pos.0;
+        let next = world
+            .resolve_move(pos.1, pos.2, d, 0)
+            .expect("ascent blocked on the staircase");
+        if next.0 != pos.0 {
+            transitions += 1;
+        }
+        pos = next;
+    }
+    assert_eq!(pos, (1, exit.0, exit.1), "did not arrive at the upper exit");
+    assert_eq!(transitions, 1, "ascent must cross floors exactly once");
+    for _ in 0..s.len + 8 {
+        if pos == (0, entry.0, entry.1) {
+            break;
+        }
+        world.current_floor = pos.0;
+        let next = world
+            .resolve_move(pos.1, pos.2, -d, 0)
+            .expect("descent blocked on the staircase");
+        if next.0 != pos.0 {
+            transitions += 1;
+        }
+        pos = next;
+    }
+    assert_eq!(
+        pos,
+        (0, entry.0, entry.1),
+        "round trip did not return to start"
+    );
+    assert_eq!(transitions, 2, "round trip must cross floors exactly twice");
+}
+
+#[test]
+fn resolve_move_never_crosses_a_plain_wall() {
+    // No first-match landing, no EMPTY fallback: a step into a wall away
+    // from any staircase is simply blocked, even with a floor above.
+    let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(42));
+    assert_eq!(world.resolve_move(1, 1, 0, -1), None);
+    assert_eq!(world.resolve_move(1, 1, -1, 0), None);
+    // Beside a staircase: stepping sideways out of the shaft's north row
+    // hits the inter-band wall row on BOTH floors, so it must block too
+    // (no leak through the shaft's side wall).
+    let s = world.floors[0]
+        .shafts
+        .iter()
+        .find(|s| s.end == maze::StairEnd::Lower)
+        .unwrap()
+        .shaft;
+    let mid_x = s.foot_col() as i32 + s.dir * 2;
+    assert_eq!(world.resolve_move(mid_x, s.y as i32, 0, -1), None);
+    // ...while stepping along the south row inside the shaft is a plain
+    // same-floor move, not a crossing.
+    assert_eq!(
+        world.resolve_move(mid_x, s.y as i32, 0, 1),
+        Some((0, mid_x, s.y as i32 + 1))
+    );
+    // Floor-0 Upper-end guard: in a one-floor world the goal shaft's
+    // sealed foot end must block (no underflow, no crossing to floor -1).
+    let one = game::World::new(1, 15, 13, &mut StdRng::seed_from_u64(42));
+    let gs = one.floors[0].shafts[0].shaft;
+    assert_eq!(
+        one.resolve_move(gs.foot_col() as i32, gs.y as i32, -gs.dir, 0),
+        None
+    );
+}
+
+#[test]
+fn whole_world_is_one_connected_space_via_staircases() {
+    // BFS over (floor, x, y) driven by the REAL World::resolve_move —
+    // not a re-implementation of its rule — so a divergence in the game
+    // code fails here. Doors are pre-opened in the maps because they
+    // auto-open when the player is adjacent in the real game, and
+    // resolve_move (correctly) treats a closed door as solid. Every
+    // walkable cell of every floor must be reached from the ground-floor
+    // spawn; the staircases are the only way between floors, so this
+    // fails if any shaft is sealed or any plan shape disconnects.
+    let tiers: &[(&[u64], usize, usize, usize)] = &[
+        (&[0, 3, 42], 25, 19, 2),
+        (&[0, 3, 42], 31, 25, 3),
+        (&[0, 42], 51, 41, 5),
+        (&[42], 121, 91, 12),
+    ];
+    for &(seeds, w, h, floors) in tiers {
+        for &seed in seeds {
+            let mut world = game::World::new(floors, w, h, &mut StdRng::seed_from_u64(seed));
+            for floor in &mut world.floors {
+                for yy in 0..floor.map.height() {
+                    for xx in 0..floor.map.width() {
+                        if floor.map.get(xx as i32, yy as i32).is_some_and(door) {
+                            floor.map.set(xx, yy, TILE_EMPTY);
+                        }
+                    }
+                }
+            }
+            let mut seen: HashSet<(usize, i32, i32)> = HashSet::new();
+            let mut q = VecDeque::from([(0usize, 1i32, 1i32)]);
+            seen.insert((0, 1, 1));
+            while let Some((f, x, y)) = q.pop_front() {
+                world.current_floor = f;
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    if let Some(n) = world.resolve_move(x, y, dx, dy) {
+                        if seen.insert(n) {
+                            q.push_back(n);
+                        }
+                    }
+                }
+            }
+            for (f, floor) in world.floors.iter().enumerate() {
+                for yy in 0..floor.map.height() {
+                    for xx in 0..floor.map.width() {
+                        if !floor.map.is_solid(xx as i32, yy as i32) {
+                            assert!(
+                                seen.contains(&(f, xx as i32, yy as i32)),
+                                "unreachable cell floor={f} ({xx},{yy}) seed={seed} {w}x{h}x{floors}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

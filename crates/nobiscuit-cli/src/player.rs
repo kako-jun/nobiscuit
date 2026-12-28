@@ -1,6 +1,6 @@
-use termray::{Camera, TileMap};
+use termray::Camera;
 
-use crate::input::GameInput;
+use crate::heights::NobiscuitHeightMap;
 
 /// Cardinal direction (90-degree increments)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,6 +79,11 @@ enum Motion {
 const MOVE_SPEED: f64 = 4.0;
 const TURN_SPEED: f64 = 6.0;
 
+/// The player: a grid position, a facing, and an eased camera. Movement
+/// decisions (which cell, which floor) belong to `World::resolve_move`;
+/// the player only animates toward a target the world approved, and its
+/// eye height follows the floor height under the camera so walking up a
+/// staircase raises the view smoothly (Issue #30).
 pub struct Player {
     pub camera: Camera,
     /// Grid position (tile coordinates)
@@ -107,17 +112,63 @@ impl Player {
         }
     }
 
-    /// Teleport player to a new position (used for floor transitions)
-    pub fn teleport(&mut self, x: f64, y: f64) {
-        self.grid_x = x as i32;
-        self.grid_y = y as i32;
-        self.camera.x = x;
-        self.camera.y = y;
-        self.motion = Motion::Idle;
+    pub fn is_idle(&self) -> bool {
+        matches!(self.motion, Motion::Idle)
     }
 
-    pub fn update(&mut self, input: Option<&GameInput>, map: &dyn TileMap, dt: f64) {
-        // Advance any in-progress animation
+    pub fn grid_pos(&self) -> (i32, i32) {
+        (self.grid_x, self.grid_y)
+    }
+
+    pub fn forward_delta(&self) -> (i32, i32) {
+        (self.facing.dx(), self.facing.dy())
+    }
+
+    pub fn backward_delta(&self) -> (i32, i32) {
+        let reverse = self.facing.turn_left().turn_left();
+        (reverse.dx(), reverse.dy())
+    }
+
+    pub fn start_turn(&mut self, left: bool) {
+        if !self.is_idle() {
+            return;
+        }
+        let old_angle = self.facing.angle();
+        self.facing = if left {
+            self.facing.turn_left()
+        } else {
+            self.facing.turn_right()
+        };
+        self.motion = Motion::Turning {
+            from_angle: old_angle,
+            to_angle: self.facing.angle(),
+            progress: 0.0,
+        };
+    }
+
+    /// Begin an eased slide into the target cell (already approved by
+    /// `World::resolve_move`, possibly on another floor — the position
+    /// and facing are continuous either way).
+    pub fn start_move(&mut self, nx: i32, ny: i32) {
+        if !self.is_idle() {
+            return;
+        }
+        let from_x = self.camera.x;
+        let from_y = self.camera.y;
+        self.grid_x = nx;
+        self.grid_y = ny;
+        self.motion = Motion::Moving {
+            from_x,
+            from_y,
+            to_x: nx as f64 + 0.5,
+            to_y: ny as f64 + 0.5,
+            progress: 0.0,
+        };
+    }
+
+    /// Advance any in-progress animation and settle the eye height on the
+    /// floor surface under the camera.
+    pub fn advance(&mut self, dt: f64, heights: &NobiscuitHeightMap) {
         match &mut self.motion {
             Motion::Moving {
                 from_x,
@@ -153,62 +204,7 @@ impl Player {
             }
             Motion::Idle => {}
         }
-
-        // Accept new input only when idle
-        if !matches!(self.motion, Motion::Idle) {
-            return;
-        }
-
-        let Some(input) = input else { return };
-
-        match input {
-            GameInput::TurnLeft => {
-                let old_angle = self.facing.angle();
-                self.facing = self.facing.turn_left();
-                self.motion = Motion::Turning {
-                    from_angle: old_angle,
-                    to_angle: self.facing.angle(),
-                    progress: 0.0,
-                };
-            }
-            GameInput::TurnRight => {
-                let old_angle = self.facing.angle();
-                self.facing = self.facing.turn_right();
-                self.motion = Motion::Turning {
-                    from_angle: old_angle,
-                    to_angle: self.facing.angle(),
-                    progress: 0.0,
-                };
-            }
-            GameInput::MoveForward => {
-                self.try_grid_move(self.facing, map);
-            }
-            GameInput::MoveBackward => {
-                // Move in reverse direction (no turning)
-                let reverse = self.facing.turn_left().turn_left();
-                self.try_grid_move(reverse, map);
-            }
-            _ => {}
-        }
-    }
-
-    fn try_grid_move(&mut self, dir: Dir, map: &dyn TileMap) {
-        let nx = self.grid_x + dir.dx();
-        let ny = self.grid_y + dir.dy();
-
-        if !map.is_solid(nx, ny) {
-            let from_x = self.camera.x;
-            let from_y = self.camera.y;
-            self.grid_x = nx;
-            self.grid_y = ny;
-            self.motion = Motion::Moving {
-                from_x,
-                from_y,
-                to_x: nx as f64 + 0.5,
-                to_y: ny as f64 + 0.5,
-                progress: 0.0,
-            };
-        }
+        self.camera.z = heights.floor_height_at(self.camera.x, self.camera.y) + 0.5;
     }
 }
 
