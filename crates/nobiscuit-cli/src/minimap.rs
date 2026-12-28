@@ -67,11 +67,19 @@ pub fn render_minimap(
             }
 
             // In comic mode (Issue #46) the minimap switches to a
-            // grayscale palette whose values are spaced far apart:
-            // after the alpha blend and the screentone post-process,
-            // adjacent tile kinds still land in different tone bands
-            // (the colour palette's wall/floor luminance gap is
-            // smaller than one band once blended at MINIMAP_ALPHA).
+            // grayscale palette whose values are spaced far apart.
+            // Blending at MINIMAP_ALPHA shrinks any palette gap to
+            // 0.4x, so only the widest gap is *guaranteed* to cross a
+            // tone band on every background — wall (30) vs floor
+            // (175) — which keeps the map's structure readable. The
+            // remaining kinds are ordered by brightness (goal
+            // brightest, then shoji / window-pass / fusuma, stairs
+            // between wall and floor) and the markers sit at the
+            // extremes, so they separate from their surroundings in
+            // relative terms even where no band crossing is promised.
+            // (The colour palette's wall/floor luminance gap, once
+            // blended, is smaller than one band, which is why the
+            // colour palette cannot be reused here.)
             let gray = |v: u8| Color::rgb(v, v, v);
             let color = if comic {
                 match tile {
@@ -116,9 +124,11 @@ pub fn render_minimap(
     }
 
     // Draw player dot (red, 3x3, slightly more opaque). In comic
-    // mode it is pure black — the darkest mark on the map — and the
-    // direction line is pure white, so both survive the tone pass
-    // by brightness and shape, not by hue (Issue #46).
+    // mode the palette colour is pure black and the direction line
+    // below is pure white; both blend at alpha 0.8, so they are not
+    // literally solid in the output, but they stay the darkest /
+    // brightest marks on the map and survive the tone pass by
+    // brightness and shape, not by hue (Issue #46).
     let px = offset_x + (player_x * MINIMAP_SCALE as f64) as usize;
     let py = offset_y + (player_y * MINIMAP_SCALE as f64) as usize;
     let player_color = if comic {

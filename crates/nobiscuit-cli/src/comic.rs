@@ -6,10 +6,12 @@
 //! brightness bands, and each band is drawn as a halftone pattern
 //! whose ink density is fixed per band (dense dots for dark bands,
 //! sparse dots for bright bands, solid black / pure white at the
-//! endpoints). The pattern is a 4x4 Bayer ordered dither, so the
-//! mapping is a pure function of (luminance, x, y) and can be pinned
-//! by tests. Textures and generation are untouched; this runs on the
-//! finished framebuffer only.
+//! endpoints). The nominal densities are 1.0 / 0.8 / 0.6 / 0.4 /
+//! 0.2 / 0.0; a 4x4 matrix realises them as 16 / 13 / 10 / 6 / 3 / 0
+//! ink pixels per period. The pattern is a 4x4 Bayer ordered
+//! dither, so the mapping is a pure function of (luminance, x, y)
+//! and can be pinned by tests. Textures and generation are
+//! untouched; this runs on the finished framebuffer only.
 
 use termray::{Color, Framebuffer};
 
@@ -122,6 +124,37 @@ mod tests {
         }
         assert_eq!(band_density(0), 1.0);
         assert_eq!(band_density(TONE_BANDS - 1), 0.0);
+    }
+
+    #[test]
+    fn headline_numbers_are_pinned_literally() {
+        // The docs quote 6 bands with densities 1.0..0.0; pin the
+        // numbers themselves, not just their relationships, so a
+        // silent change of TONE_BANDS or the density formula fails.
+        assert_eq!(TONE_BANDS, 6);
+        let densities: Vec<f64> = (0..TONE_BANDS).map(band_density).collect();
+        assert_eq!(densities, vec![1.0, 0.8, 0.6, 0.4, 0.2, 0.0]);
+        // Ink pixels per 4x4 Bayer period, per band.
+        let counts: Vec<usize> = (0..TONE_BANDS).map(|b| ink_count(band_centre(b))).collect();
+        assert_eq!(counts, vec![16, 13, 10, 6, 3, 0]);
+    }
+
+    #[test]
+    fn mid_band_pattern_is_pinned() {
+        // Golden 4x4 pattern for band 2 (nominal density 0.6: ink
+        // where the Bayer value is <= 9). Pins the matrix itself,
+        // not just its per-band counts.
+        let expected = [
+            [true, true, true, false],
+            [false, true, false, true],
+            [true, false, true, true],
+            [false, true, false, true],
+        ];
+        for (y, row) in expected.iter().enumerate() {
+            for (x, &want) in row.iter().enumerate() {
+                assert_eq!(is_ink(band_centre(2), x, y), want, "at ({x}, {y})");
+            }
+        }
     }
 
     #[test]
