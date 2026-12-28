@@ -1,14 +1,16 @@
 use termray::{Sprite, TileMap};
 
+use crate::maze::RoomRole;
 use crate::nobiscuit_map::NobiscuitMap;
 use crate::tiles::{
-    TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_EMPTY, TILE_GOAL,
-    TILE_STAIRS_DOWN, TILE_STAIRS_UP,
+    FloorKind, TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_EMPTY,
+    TILE_GOAL, TILE_STAIRS_DOWN, TILE_STAIRS_UP,
 };
 use rand::Rng;
 use rand::seq::SliceRandom;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::maze;
 
@@ -70,11 +72,17 @@ pub const SPRITE_BISCUIT: u8 = 1;
 pub const SPRITE_GOAL: u8 = 2;
 pub const SPRITE_STAIRS_UP: u8 = 3;
 pub const SPRITE_STAIRS_DOWN: u8 = 4;
+pub const SPRITE_DESK: u8 = 5;
+pub const SPRITE_TANSU: u8 = 6;
+pub const SPRITE_TV: u8 = 7;
+pub const SPRITE_FRIDGE: u8 = 8;
 
-/// A floor in the world: its map and its sprites
+/// A floor in the world: its map, its sprites and the per-cell floor
+/// materials implied by the room roles (Issue #38).
 pub struct Floor {
     pub map: NobiscuitMap,
     pub sprites: Vec<Sprite>,
+    pub floor_kinds: Rc<Vec<FloorKind>>,
 }
 
 /// Multiple floors connected by stairs
@@ -89,9 +97,15 @@ impl World {
         let mut floors = Vec::new();
 
         for i in 0..num_floors {
-            let map = maze::generate_floor(maze_w, maze_h, i, num_floors, rng);
-            let sprites = place_floor_items(&map, i == 0, rng);
-            floors.push(Floor { map, sprites });
+            let (map, rooms, floor_kinds) =
+                maze::generate_floor_full(maze_w, maze_h, i, num_floors, rng);
+            let mut sprites = place_floor_items(&map, i == 0, rng);
+            place_furniture(&map, &rooms, &mut sprites, rng);
+            floors.push(Floor {
+                map,
+                sprites,
+                floor_kinds: Rc::new(floor_kinds),
+            });
         }
 
         World {
@@ -122,6 +136,10 @@ impl World {
 
     pub fn current_map_mut(&mut self) -> &mut NobiscuitMap {
         &mut self.floors[self.current_floor].map
+    }
+
+    pub fn current_floor_kinds(&self) -> Rc<Vec<FloorKind>> {
+        self.floors[self.current_floor].floor_kinds.clone()
     }
 
     pub fn current_sprites(&self) -> &[Sprite] {
@@ -253,6 +271,82 @@ fn place_floor_items(map: &dyn TileMap, is_ground_floor: bool, rng: &mut impl Rn
     }
 
     sprites
+}
+
+/// Dress rooms according to their role (Issue #38): a television and a
+/// desk in the living room, a desk or a tansu chest in bedrooms, a fridge
+/// in the kitchen. Furniture is a sprite on a free corner/edge cell of the
+/// room; it never replaces a biscuit, a stair or the spawn cell.
+fn place_furniture(
+    map: &NobiscuitMap,
+    rooms: &[maze::Room],
+    sprites: &mut Vec<Sprite>,
+    rng: &mut impl Rng,
+) {
+    let occupied = |sprites: &[Sprite], x: usize, y: usize| {
+        sprites
+            .iter()
+            .any(|s| s.x == x as f64 + 0.5 && s.y == y as f64 + 0.5)
+    };
+    for room in rooms {
+        let kinds: &[u8] = match room.role {
+            RoomRole::Living => &[SPRITE_TV, SPRITE_DESK],
+            RoomRole::Bedroom => &[SPRITE_DESK, SPRITE_TANSU],
+            RoomRole::Kitchen => &[SPRITE_FRIDGE],
+            _ => &[],
+        };
+        let count = match room.role {
+            RoomRole::Living => 2.min(kinds.len()),
+            // A larger bedroom takes both a desk and a tansu; a small one
+            // takes one of them.
+            RoomRole::Bedroom => {
+                if room.w * room.h >= 15 {
+                    2
+                } else {
+                    1
+                }
+            }
+            RoomRole::Kitchen => 1,
+            _ => 0,
+        };
+        if count == 0 {
+            continue;
+        }
+        // Candidate cells: corners first, then the rest of the room.
+        let mut cells: Vec<(usize, usize)> = Vec::new();
+        for y in room.y..room.y + room.h {
+            for x in room.x..room.x + room.w {
+                cells.push((x, y));
+            }
+        }
+        cells.sort_by_key(|&(x, y)| {
+            let corner = (x == room.x || x == room.x + room.w - 1) as usize
+                + (y == room.y || y == room.y + room.h - 1) as usize;
+            std::cmp::Reverse(corner)
+        });
+        let mut kinds: Vec<u8> = kinds.to_vec();
+        if room.role == RoomRole::Bedroom {
+            kinds.shuffle(rng);
+        }
+        let mut placed = 0;
+        for &kind in &kinds {
+            if placed >= count {
+                break;
+            }
+            if let Some(&(x, y)) = cells.iter().find(|&&(x, y)| {
+                (x, y) != (1, 1)
+                    && map.get(x as i32, y as i32) == Some(TILE_EMPTY)
+                    && !occupied(sprites, x, y)
+            }) {
+                sprites.push(Sprite {
+                    x: x as f64 + 0.5,
+                    y: y as f64 + 0.5,
+                    sprite_type: kind,
+                });
+                placed += 1;
+            }
+        }
+    }
 }
 
 #[derive(Debug)]

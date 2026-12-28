@@ -17,3 +17,14 @@ pub const TILE_SHOJI: TileType = 11;
 
 /// Permanently open interior window; decoration windows remain solid.
 pub const TILE_WINDOW_PASS: TileType = 12;
+
+/// Floor material of a cell, derived from the role of the room it belongs
+/// to (Issue #38). The floor renderer only receives world coordinates, so
+/// the material travels alongside the map in `World` floors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloorKind {
+    Tatami,
+    Wood,
+    Water,
+    Stone,
+}

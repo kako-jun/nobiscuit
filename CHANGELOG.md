@@ -7,6 +7,33 @@ All notable changes to nobiscuit are documented in this file. The format is base
 ## [Unreleased]
 
 ### Changed
+- House plans returned to the Nobi house room composition (#38): room interiors
+  are now 3-5 x 3-4 cells (2-high beside the corridor) (was up to 9x9), laid out as bands of rooms with a
+  width-2 corridor that spans only part of the floor (was a width-3 wall-to-wall
+  hallway). Per the owner's 2026-12-28 ruling, the scale is deliberately larger
+  than Issue #4's original 2x2-4x3 dimensions — likeness to the Nobi house takes
+  priority — with rooms structured by tatami modules, role floors and furniture
+  so the larger scale does not read as empty halls. Rooms carry roles (genkan /
+  living / kitchen / bath / toilet / bedroom) assigned per floor; door types and
+  floor materials (tatami, boards, wet-area tile, genkan stone) are decided by
+  the roles on both sides of an opening instead of by room area.
+- Openings are type-consistent: spanning-tree connections are always doors, and
+  pass-through windows appear only as extra loops between living/bedroom space,
+  so no room's only entrance is a window. The "first room-to-room link is always
+  a window" rule is removed. Dead-end rooms get a second opening first in loop
+  selection (~30% of remaining pairs).
+- Interior palette follows the 2005 anime approximations: cream walls (#F2EAD8),
+  dark-wood members (#6B4A2F), and a warm off-white ceiling (#EFE9DC) instead of
+  sky blue. Wall grooves and per-tile variation are weakened (a strong pillar
+  line only every third tile) so flat walls no longer read as pillar rows.
+- Decorative shoji are placed as one continuous run along a wall instead of
+  per-cell rolls; decorative glass windows are no longer placed on interior
+  walls. Rooms are dressed by role with furniture sprites (TV and desk in the
+  living room, desk or tansu in bedrooms, fridge in the kitchen).
+- Connectivity is verified in release builds too; a failed floor regenerates
+  with the advanced seed stream instead of relying on debug assertions.
+
+### Changed (earlier in this cycle)
 - Rebuilt ordinary floors as one non-overlapping BSP house plan with bounded rooms,
   a long hallway lined with doors on both sides, and at most one opening per shared
   region pair. Removed duplicate wall openings and regeneration/wall-off repairs (#35).

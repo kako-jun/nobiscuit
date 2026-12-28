@@ -2,8 +2,8 @@ use termray::TileMap;
 
 use crate::nobiscuit_map::NobiscuitMap;
 use crate::tiles::{
-    TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_EMPTY, TILE_GOAL,
-    TILE_SHOJI, TILE_STAIRS_DOWN, TILE_STAIRS_UP, TILE_VOID, TILE_WALL, TILE_WINDOW,
+    FloorKind, TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_EMPTY,
+    TILE_GOAL, TILE_SHOJI, TILE_STAIRS_DOWN, TILE_STAIRS_UP, TILE_VOID, TILE_WALL, TILE_WINDOW,
     TILE_WINDOW_PASS, TileType,
 };
 use rand::Rng;
@@ -13,6 +13,31 @@ use std::collections::{BTreeMap, VecDeque};
 const PLAYER_START: (usize, usize) = (1, 1);
 const DIRS4: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
+/// What a room is for. Assigned once per floor after the plan is laid out;
+/// door types and floor materials are derived from the roles on both sides
+/// of an opening, never from room area (Issue #38, replacing the #35 rule
+/// where area was a proxy: every 3x3 room got a toilet door).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomRole {
+    Genkan,
+    Living,
+    Kitchen,
+    Bath,
+    Toilet,
+    Bedroom,
+}
+
+impl RoomRole {
+    pub fn floor_kind(self) -> FloorKind {
+        match self {
+            RoomRole::Genkan => FloorKind::Stone,
+            RoomRole::Living | RoomRole::Bedroom => FloorKind::Tatami,
+            RoomRole::Kitchen => FloorKind::Wood,
+            RoomRole::Bath | RoomRole::Toilet => FloorKind::Water,
+        }
+    }
+}
+
 /// Interior bounds of a room (walls are immediately outside the rectangle).
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
@@ -20,42 +45,209 @@ pub struct Room {
     pub y: usize,
     pub w: usize,
     pub h: usize,
+    pub role: RoomRole,
 }
 
 impl Room {
     fn contains(self, x: usize, y: usize) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
+    fn area(self) -> usize {
+        self.w * self.h
+    }
 }
 
-/// Split one wall-inclusive rectangle. Children share exactly one wall;
-/// no depth cutoff is allowed to leave enormous rooms on large floors.
-fn partition(x: usize, y: usize, w: usize, h: usize, rooms: &mut Vec<Room>, rng: &mut impl Rng) {
-    if w <= 11 && h <= 11 {
-        rooms.push(Room {
-            x: x + 1,
-            y: y + 1,
-            w: w - 2,
-            h: h - 2,
-        });
+/// Random composition of `total` into parts drawn from `parts`, or `None`
+/// when the total cannot be formed. Used to segment a floor axis into
+/// room pitches (interior + 1 shared wall) in the Issue #4 size band, so
+/// small rooms occur naturally instead of every leaf hitting the cap.
+fn compose(total: usize, parts: &[usize], rng: &mut impl Rng) -> Option<Vec<usize>> {
+    let min_part = *parts.iter().min()?;
+    let mut can = vec![false; total + 1];
+    can[0] = true;
+    for t in 1..=total {
+        can[t] = parts.iter().any(|&p| p <= t && can[t - p]);
+    }
+    if !can[total] {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut rest = total;
+    while rest > 0 {
+        let options: Vec<usize> = parts
+            .iter()
+            .copied()
+            .filter(|&p| p <= rest && can[rest - p] && (rest - p == 0 || rest - p >= min_part))
+            .collect();
+        let p = *options.choose(rng)?;
+        out.push(p);
+        rest -= p;
+    }
+    Some(out)
+}
+
+/// Lay out one floor as bands of rooms plus, on floors big enough, one
+/// width-2 corridor that spans only part of the floor instead of running
+/// wall to wall as a single spine. Returns the rooms and the corridor
+/// rectangle (interior coordinates), if a corridor was reserved.
+///
+/// Scale (owner ruling, 2026-12-28): likeness to the Nobi house outranks
+/// Issue #4's original 2x2-4x3 dimensions, so interiors are 3-5 x 3-4
+/// cells — big enough for tatami modules and role furniture to structure
+/// the space. The only shorter rooms are the ones flanking the corridor
+/// in its own band (height 2, water-closet sized). What stays banned is
+/// the symptom: large *empty* rooms. Rooms are kept structured by role
+/// floors, tatami edging and furniture, and the visual checks across
+/// seeds/sizes guard the hall reading.
+fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Option<Room>) {
+    // Column segmentation is drawn per band, not shared across the whole
+    // floor: a single global lattice reads as a facility grid of identical
+    // boxes on the minimap, while real houses stagger their partitions.
+    let mut col_pitches_per_band: Vec<Vec<usize>> = Vec::new();
+    let want_corridor = width >= 13 && height >= 13;
+    let (row_pitches, corridor_band) = if want_corridor {
+        match compose(height - 4, &[4, 5], rng) {
+            Some(mut rest) if !rest.is_empty() => {
+                // Insert the corridor pitch (interior height 2) away from
+                // the edge bands so the spawn room stays a room.
+                let idx = if rest.len() >= 2 {
+                    rng.gen_range(1..rest.len())
+                } else {
+                    1
+                };
+                rest.insert(idx, 3);
+                let band = idx;
+                (rest, Some(band))
+            }
+            _ => (
+                compose(height - 1, &[4, 5], rng).unwrap_or_else(|| vec![height - 1]),
+                None,
+            ),
+        }
+    } else {
+        (
+            compose(height - 1, &[4, 5], rng).unwrap_or_else(|| vec![height - 1]),
+            None,
+        )
+    };
+
+    // Interior start coordinate of each segment along an axis.
+    let starts = |pitches: &[usize]| -> Vec<usize> {
+        let mut out = Vec::with_capacity(pitches.len());
+        let mut cur = 1usize;
+        for &p in pitches {
+            out.push(cur);
+            cur += p;
+        }
+        out
+    };
+    let row_y = starts(&row_pitches);
+    for _ in &row_pitches {
+        col_pitches_per_band
+            .push(compose(width - 1, &[4, 5, 6], rng).unwrap_or_else(|| vec![width - 1]));
+    }
+
+    // Corridor extent: a contiguous run of segments in the corridor band,
+    // at least 3 segments when the floor has that many, but never the
+    // whole band when there are segments to spare.
+    let corridor_span = corridor_band.map(|band| {
+        let col_pitches = &col_pitches_per_band[band];
+        let nseg = col_pitches.len();
+        if nseg >= 3 {
+            let len = (nseg * 2 / 3).max(2).min(nseg - 1);
+            let mut start = rng.gen_range(0..=(nseg - len));
+            let mut end = start + len - 1;
+            // Grow the span (without ever covering the whole band) until
+            // the corridor run is at least 9 cells long, where possible.
+            let span_len = |a: usize, b: usize| col_pitches[a..=b].iter().sum::<usize>() - 1;
+            while span_len(start, end) < 9 {
+                if end + 1 < nseg {
+                    end += 1;
+                } else if start > 0 {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            (start, end)
+        } else {
+            (0, nseg - 1)
+        }
+    });
+
+    let mut rooms = Vec::new();
+    let mut corridor = None;
+    for (band, &pitch_h) in row_pitches.iter().enumerate() {
+        let col_pitches = &col_pitches_per_band[band];
+        let col_x = starts(col_pitches);
+        for (seg, &pitch_w) in col_pitches.iter().enumerate() {
+            let rect = Room {
+                x: col_x[seg],
+                y: row_y[band],
+                w: pitch_w - 1,
+                h: pitch_h - 1,
+                role: RoomRole::Bedroom,
+            };
+            if Some(band) == corridor_band {
+                if let Some((first, last)) = corridor_span {
+                    if seg == first {
+                        let w: usize = col_pitches[first..=last].iter().sum::<usize>() - 1;
+                        corridor = Some(Room {
+                            x: col_x[first],
+                            y: row_y[band],
+                            w,
+                            h: pitch_h - 1,
+                            role: RoomRole::Bedroom,
+                        });
+                    }
+                    if (first..=last).contains(&seg) {
+                        continue;
+                    }
+                }
+            }
+            rooms.push(rect);
+        }
+    }
+    (rooms, corridor)
+}
+
+/// Assign roles for one floor: the spawn room is the genkan, the largest
+/// room is the living room, and the smallest rooms become the water rooms
+/// (toilet, bath, kitchen in that order). Floors with many rooms get
+/// additional water-room sets, like the endless house repeating itself.
+fn assign_roles(rooms: &mut [Room], rng: &mut impl Rng) {
+    if rooms.is_empty() {
         return;
     }
-    let vertical = w > 11 && (h <= 11 || w > h || (w == h && rng.gen_bool(0.5)));
-    let extent = if vertical { w } else { h };
-    // Both children have at least a 3-cell interior. Even split positions
-    // preserve the shared wall lattice; choosing near the middle bounds depth.
-    let candidates: Vec<_> = (4..=extent - 5)
-        .step_by(2)
-        .filter(|&s| s >= extent / 3 && s <= extent * 2 / 3)
-        .collect();
-    let split = *candidates.choose(rng).expect("splittable room");
-    if vertical {
-        partition(x, y, split + 1, h, rooms, rng);
-        partition(x + split, y, w - split, h, rooms, rng);
-    } else {
-        partition(x, y, w, split + 1, rooms, rng);
-        partition(x, y + split, w, h - split, rooms, rng);
+    let genkan = rooms
+        .iter()
+        .position(|r| r.contains(PLAYER_START.0, PLAYER_START.1))
+        .unwrap_or(0);
+    rooms[genkan].role = RoomRole::Genkan;
+
+    let mut largest: Vec<usize> = (0..rooms.len()).filter(|&i| i != genkan).collect();
+    largest.sort_by_key(|&i| rooms[i].area());
+    if let Some(&living) = largest.last() {
+        rooms[living].role = RoomRole::Living;
     }
+
+    let sets = (rooms.len() / 24).max(1);
+    let mut by_area: Vec<usize> = (0..rooms.len())
+        .filter(|&i| rooms[i].role == RoomRole::Bedroom)
+        .collect();
+    by_area.sort_by_key(|&i| rooms[i].area());
+    let mut cursor = 0;
+    for _ in 0..sets {
+        for role in [RoomRole::Toilet, RoomRole::Bath, RoomRole::Kitchen] {
+            if cursor >= by_area.len() {
+                break;
+            }
+            let idx = by_area[cursor];
+            cursor += 1;
+            rooms[idx].role = role;
+        }
+    }
+    let _ = rng; // roles are deterministic given the plan; rng kept for symmetry
 }
 
 /// A connection belongs to a pair of regions, not to each wall cell.
@@ -73,22 +265,48 @@ fn root(parent: &mut [usize], mut n: usize) -> usize {
     n
 }
 
-fn door_for(rooms: &[Room], a: usize, b: usize) -> TileType {
-    if a == 0 || b == 0 {
-        TILE_DOOR_GENKAN
+/// The role of a region: rooms carry their own role; the corridor region
+/// (id == rooms.len()) reports `None`.
+fn role_of(rooms: &[Room], corridor_id: Option<usize>, id: usize) -> Option<RoomRole> {
+    if Some(id) == corridor_id {
+        None
     } else {
-        let area = [a, b]
-            .into_iter()
-            .filter_map(|i| rooms.get(i))
-            .map(|r| r.w * r.h)
-            .min()
-            .unwrap_or(usize::MAX);
-        match area {
-            0..=9 => TILE_DOOR_TOILET,
-            10..=21 => TILE_DOOR_KITCHEN,
-            _ => TILE_DOOR_FUSUMA,
-        }
+        rooms.get(id).map(|r| r.role)
     }
+}
+
+/// Door tile for an opening, decided by the roles on BOTH sides.
+/// Symmetric in the pair, so a door is the same door from either side
+/// (door<->door, never door<->window).
+fn door_for(rooms: &[Room], corridor_id: Option<usize>, a: usize, b: usize) -> TileType {
+    let roles = [
+        role_of(rooms, corridor_id, a),
+        role_of(rooms, corridor_id, b),
+    ];
+    if roles.contains(&Some(RoomRole::Genkan)) {
+        TILE_DOOR_GENKAN
+    } else if roles
+        .iter()
+        .any(|r| matches!(r, Some(RoomRole::Toilet) | Some(RoomRole::Bath)))
+    {
+        TILE_DOOR_TOILET
+    } else if roles.contains(&Some(RoomRole::Kitchen)) {
+        TILE_DOOR_KITCHEN
+    } else {
+        TILE_DOOR_FUSUMA
+    }
+}
+
+/// A pass-through window may only join living/bedroom space (a room or the
+/// corridor). Water rooms and the genkan never open through a window, and
+/// windows are only ever added as extra loops, so no room's only entrance
+/// is a window.
+fn window_allowed(rooms: &[Room], corridor_id: Option<usize>, a: usize, b: usize) -> bool {
+    let ok = |id: usize| match role_of(rooms, corridor_id, id) {
+        None => true, // corridor
+        Some(role) => matches!(role, RoomRole::Living | RoomRole::Bedroom),
+    };
+    ok(a) && ok(b)
 }
 
 fn connect_regions(
@@ -115,12 +333,17 @@ fn connect_regions(
                 if a == usize::MAX || b == usize::MAX || a == b {
                     continue;
                 }
-                // Leave a jamb on either end; neither room may meet the opening
-                // at a corner. This also excludes T-junctions in partition walls.
-                if at(-dx + dy, -dy + dx) != a
-                    || at(-dx - dy, -dy - dx) != a
-                    || at(dx + dy, dy + dx) != b
-                    || at(dx - dy, dy - dx) != b
+                // Leave a jamb on either end. The diagonal cells beside the
+                // opening must belong to the same region or be wall (a corner
+                // post where a perpendicular partition meets). Requiring them
+                // to be region floor, as #35 did, would seal every 2-cell-wide
+                // room: at Issue #4 sizes a short room side has no middle cell.
+                let diag_ok =
+                    |owner_v: usize, region: usize| owner_v == region || owner_v == usize::MAX;
+                if !diag_ok(at(-dx + dy, -dy + dx), a)
+                    || !diag_ok(at(-dx - dy, -dy - dx), a)
+                    || !diag_ok(at(dx + dy, dy + dx), b)
+                    || !diag_ok(at(dx - dy, dy - dx), b)
                 {
                     continue;
                 }
@@ -133,110 +356,361 @@ fn connect_regions(
         .map(|((a, b), candidates)| Connection { a, b, candidates })
         .collect();
     edges.shuffle(rng);
-    let mut parent: Vec<_> = (0..rooms.len() + usize::from(corridor_id.is_some())).collect();
+    let region_count = rooms.len() + usize::from(corridor_id.is_some());
+    let mut parent: Vec<_> = (0..region_count).collect();
     let mut selected = vec![false; edges.len()];
-    // Every room facing the long hallway gets one entrance. These edges form a
-    // star, so they cannot themselves introduce cycles or merge the room walls.
-    for (i, e) in edges.iter().enumerate() {
-        if corridor_id.is_some_and(|c| e.a == c || e.b == c) {
-            selected[i] = true;
-            let a = root(&mut parent, e.a);
-            let b = root(&mut parent, e.b);
-            parent[a] = b;
-        }
-    }
-    for (i, e) in edges.iter().enumerate() {
+    let mut is_window = vec![false; edges.len()];
+    let mut degree = vec![0usize; region_count];
+
+    // Spanning tree first. Corridor-facing edges go first so every room on
+    // the corridor opens onto it; the rest of the tree links room to room.
+    // Tree edges are always doors, which is what guarantees every region
+    // has a door entrance.
+    let mut order: Vec<usize> = (0..edges.len()).collect();
+    order.sort_by_key(|&i| {
+        let e = &edges[i];
+        usize::from(!corridor_id.is_some_and(|c| e.a == c || e.b == c))
+    });
+    for &i in &order {
+        let e = &edges[i];
         let a = root(&mut parent, e.a);
         let b = root(&mut parent, e.b);
         if a != b {
             selected[i] = true;
             parent[a] = b;
+            degree[e.a] += 1;
+            degree[e.b] += 1;
         }
     }
-    let remaining: Vec<_> = (0..edges.len()).filter(|&i| !selected[i]).collect();
-    for &i in remaining.iter().take((remaining.len() * 15).div_ceil(100)) {
-        selected[i] = true;
+
+    // Extra loops: rooms left as dead ends (a single door) get a second
+    // opening first; only then are remaining pairs filled in, up to about
+    // 30% of the leftover pairs. Loop edges between living/bedroom space
+    // may become pass-through windows (window<->window from both sides).
+    let remaining: Vec<usize> = (0..edges.len()).filter(|&i| !selected[i]).collect();
+    let loop_budget = (remaining.len() * 30).div_ceil(100);
+    let mut loops = 0;
+    for pass in 0..2 {
+        for &i in &remaining {
+            if selected[i] || loops >= loop_budget {
+                continue;
+            }
+            let e = &edges[i];
+            if pass == 0 && degree[e.a] > 1 && degree[e.b] > 1 {
+                continue; // first pass: only rescue dead ends
+            }
+            selected[i] = true;
+            is_window[i] = window_allowed(rooms, corridor_id, e.a, e.b) && rng.gen_bool(0.5);
+            degree[e.a] += 1;
+            degree[e.b] += 1;
+            loops += 1;
+        }
     }
-    // Even a narrow house has direct room-to-room routes in addition to its
-    // hallway. Keep at least two such connections where the partition permits.
+
     let is_room_pair = |e: &Connection| e.a < rooms.len() && e.b < rooms.len();
-    let mut room_links = edges
+    // Keep at least one direct room-to-room door and, where an eligible
+    // pair exists, at least one room-to-room window route.
+    let mut forced: Vec<usize> = Vec::new();
+    if !edges
         .iter()
         .enumerate()
-        .filter(|(i, e)| selected[*i] && is_room_pair(e))
-        .count();
-    for (i, e) in edges.iter().enumerate() {
-        if room_links >= 2 {
-            break;
-        }
-        if !selected[i] && is_room_pair(e) {
+        .any(|(i, e)| selected[i] && !is_window[i] && is_room_pair(e))
+    {
+        if let Some(i) = edges
+            .iter()
+            .enumerate()
+            .find(|(i, e)| !selected[*i] && is_room_pair(e))
+            .map(|(i, _)| i)
+        {
             selected[i] = true;
-            room_links += 1;
+            forced.push(i);
         }
     }
-    let mut room_link_index = 0;
+    if !edges
+        .iter()
+        .enumerate()
+        .any(|(i, _)| selected[i] && is_window[i])
+    {
+        if let Some(i) = edges
+            .iter()
+            .enumerate()
+            .find(|(i, e)| !selected[*i] && window_allowed(rooms, corridor_id, e.a, e.b))
+            .map(|(i, _)| i)
+        {
+            selected[i] = true;
+            is_window[i] = true;
+            forced.push(i);
+        }
+    }
+
+    // Placement phase per edge: 0 = spanning tree, 1 = loop, 2 = forced
+    // guarantee. The pillar repair below may remove loop openings and
+    // relocate tree/forced ones, never the reverse.
+    let mut phase = vec![0u8; edges.len()];
+    for &i in &remaining {
+        if selected[i] {
+            phase[i] = 1;
+        }
+    }
+    for &i in &forced {
+        phase[i] = 2;
+    }
     for (i, e) in edges.iter().enumerate() {
         if !selected[i] {
             continue;
         }
-        let &(x, y) = e.candidates.choose(rng).expect("connection has an opening");
-        let window = if is_room_pair(e) {
-            room_link_index += 1;
-            room_link_index == 1 || (room_link_index > 2 && rng.gen_bool(0.25))
+        let safe: Vec<(usize, usize)> = e
+            .candidates
+            .iter()
+            .copied()
+            .filter(|&(x, y)| !would_isolate_pillar(map, x, y))
+            .collect();
+        let pool = if safe.is_empty() {
+            &e.candidates
         } else {
-            false
+            &safe
         };
+        let &(x, y) = pool.choose(rng).expect("connection has an opening");
         map.set(
             x,
             y,
-            if window {
+            if is_window[i] {
                 TILE_WINDOW_PASS
             } else {
-                door_for(rooms, e.a, e.b)
+                door_for(rooms, corridor_id, e.a, e.b)
             },
         );
     }
+    repair_pillars(map, &edges, &phase);
 }
 
-/// One non-overlapping house partition per floor. The main hallway occupies a
-/// reserved BSP strip with intact walls; subsequent splits only divide rooms.
-pub fn generate_maze(width: usize, height: usize, rng: &mut impl Rng) -> (NobiscuitMap, Vec<Room>) {
+/// A static solid cell: wall-like tiles that stay solid when doors open.
+fn is_static_solid(map: &NobiscuitMap, x: i32, y: i32) -> bool {
+    matches!(
+        map.get(x, y),
+        Some(TILE_WALL) | Some(TILE_SHOJI) | Some(TILE_WINDOW)
+    )
+}
+
+/// True when the wall cell at (x, y) has no static-solid neighbour, i.e.
+/// it would stand alone as a pillar once the doors around it open.
+fn is_pillar_at(map: &NobiscuitMap, x: usize, y: usize) -> bool {
+    is_static_solid(map, x as i32, y as i32)
+        && !DIRS4
+            .iter()
+            .any(|&(dx, dy)| is_static_solid(map, x as i32 + dx, y as i32 + dy))
+}
+
+/// Would placing an opening at (x, y) strand one of its wall neighbours
+/// as a pillar? (This can happen at wall crossings when several pairs
+/// open beside the same post, in any placement order.)
+fn would_isolate_pillar(map: &NobiscuitMap, x: usize, y: usize) -> bool {
+    DIRS4.iter().any(|&(dx, dy)| {
+        let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+        if map.get(nx, ny) != Some(TILE_WALL) {
+            return false;
+        }
+        !DIRS4.iter().any(|&(ddx, ddy)| {
+            let (mx, my) = (nx + ddx, ny + ddy);
+            (mx, my) != (x as i32, y as i32) && is_static_solid(map, mx, my)
+        })
+    })
+}
+
+fn is_opening_tile(tile: Option<TileType>) -> bool {
+    matches!(
+        tile,
+        Some(
+            TILE_DOOR_FUSUMA
+                | TILE_DOOR_KITCHEN
+                | TILE_DOOR_TOILET
+                | TILE_DOOR_GENKAN
+                | TILE_WINDOW_PASS
+        )
+    )
+}
+
+/// Post-placement guarantee: no wall cell is left as an isolated pillar.
+/// Loop openings beside a pillar are removed (loops are redundant by
+/// construction); tree/forced openings are relocated to another candidate
+/// of the same region pair. Connectivity is never reduced: tree edges are
+/// only ever moved, and loop edges are never load-bearing.
+fn repair_pillars(map: &mut NobiscuitMap, edges: &[Connection], phase: &[u8]) {
+    let width = map.width();
+    let height = map.height();
+    // Record which opening cells belong to loop edges (removable).
+    let mut loop_cells: Vec<(usize, usize)> = Vec::new();
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            if !is_opening_tile(map.get(x as i32, y as i32)) {
+                continue;
+            }
+            if let Some(i) = edges.iter().position(|e| e.candidates.contains(&(x, y))) {
+                if phase[i] == 1 {
+                    loop_cells.push((x, y));
+                }
+            }
+        }
+    }
+    for _ in 0..128 {
+        let pillar = (1..height - 1)
+            .flat_map(|y| (1..width - 1).map(move |x| (x, y)))
+            .find(|&(x, y)| is_pillar_at(map, x, y));
+        let Some((px, py)) = pillar else { break };
+        let neighbours: Vec<(usize, usize)> = DIRS4
+            .iter()
+            .map(|&(dx, dy)| ((px as i32 + dx) as usize, (py as i32 + dy) as usize))
+            .filter(|&(x, y)| is_opening_tile(map.get(x as i32, y as i32)))
+            .collect();
+        // 1) Remove an adjacent loop opening.
+        if let Some(&(x, y)) = neighbours.iter().find(|c| loop_cells.contains(c)) {
+            map.set(x, y, TILE_WALL);
+            loop_cells.retain(|&c| c != (x, y));
+            continue;
+        }
+        // 2) Relocate an adjacent tree/forced opening within its pair.
+        let mut fixed = false;
+        for &(x, y) in &neighbours {
+            let tile = map.get(x as i32, y as i32);
+            let Some(ei) = edges.iter().position(|e| e.candidates.contains(&(x, y))) else {
+                continue;
+            };
+            map.set(x, y, TILE_WALL);
+            let alt = edges[ei].candidates.iter().copied().find(|&c| {
+                c != (x, y)
+                    && map.get(c.0 as i32, c.1 as i32) == Some(TILE_WALL)
+                    && !would_isolate_pillar(map, c.0, c.1)
+            });
+            match alt {
+                Some(c) => {
+                    map.set(c.0, c.1, tile.unwrap());
+                    fixed = true;
+                    break;
+                }
+                None => {
+                    map.set(x, y, tile.unwrap());
+                }
+            }
+        }
+        if !fixed {
+            break;
+        }
+    }
+}
+
+/// Decorative shoji are placed as one continuous unit along a wall run,
+/// never as per-cell independent rolls (which restarted the frame every
+/// cell and read as a row of pillars). Glass windows are not placed on
+/// interior partition walls at all: an exterior window on an inside wall
+/// was part of why the plan did not read as a house.
+fn decorate_walls(map: &mut NobiscuitMap, owner: &[usize], rng: &mut impl Rng) {
+    let width = map.width();
+    let height = map.height();
+    let is_opening = |x: usize, y: usize| {
+        matches!(
+            map.get(x as i32, y as i32),
+            Some(
+                TILE_DOOR_FUSUMA
+                    | TILE_DOOR_KITCHEN
+                    | TILE_DOOR_TOILET
+                    | TILE_DOOR_GENKAN
+                    | TILE_WINDOW_PASS
+            )
+        )
+    };
+    let region_near = |x: i32, y: i32| {
+        x >= 0
+            && y >= 0
+            && (x as usize) < width
+            && (y as usize) < height
+            && owner[y as usize * width + x as usize] != usize::MAX
+    };
+    // Eligible: a plain wall cell on a partition (region on at least one
+    // side), not touching an opening. `horizontal` walls separate regions
+    // above/below; `vertical` walls separate regions left/right. Junction
+    // cells that are both are left as wall.
+    let eligible = |x: usize, y: usize, horizontal: bool| -> bool {
+        if map.get(x as i32, y as i32) != Some(TILE_WALL) {
+            return false;
+        }
+        let (xi, yi) = (x as i32, y as i32);
+        let horiz = region_near(xi, yi - 1) || region_near(xi, yi + 1);
+        let vert = region_near(xi - 1, yi) || region_near(xi + 1, yi);
+        if horizontal != horiz || horiz == vert {
+            return false;
+        }
+        !DIRS4
+            .iter()
+            .any(|&(dx, dy)| is_opening((xi + dx) as usize, (yi + dy) as usize))
+    };
+
+    let mut placements: Vec<(usize, usize)> = Vec::new();
+    // Horizontal runs (along x, per row).
+    for y in 1..height - 1 {
+        let mut x = 1;
+        while x < width - 1 {
+            if !eligible(x, y, true) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < width - 1 && eligible(x, y, true) {
+                x += 1;
+            }
+            let len = x - start;
+            if len >= 3 && rng.gen_bool(0.45) {
+                let unit = if len >= 4 && rng.gen_bool(0.5) { 3 } else { 2 };
+                let off = rng.gen_range(0..=(len - unit));
+                for dx in 0..unit {
+                    placements.push((start + off + dx, y));
+                }
+            }
+        }
+    }
+    // Vertical runs (along y, per column).
+    for x in 1..width - 1 {
+        let mut y = 1;
+        while y < height - 1 {
+            if !eligible(x, y, false) {
+                y += 1;
+                continue;
+            }
+            let start = y;
+            while y < height - 1 && eligible(x, y, false) {
+                y += 1;
+            }
+            let len = y - start;
+            if len >= 2 && rng.gen_bool(0.45) {
+                let unit = 2.min(len);
+                let off = rng.gen_range(0..=(len - unit));
+                for dy in 0..unit {
+                    placements.push((x, start + off + dy));
+                }
+            }
+        }
+    }
+    for (x, y) in placements {
+        map.set(x, y, TILE_SHOJI);
+    }
+}
+
+/// Full generation: map, rooms (with roles) and the per-cell floor
+/// material implied by the roles. Corridor cells are wood; wall and
+/// opening cells default to wood as well (a door threshold is flooring,
+/// not tatami).
+fn generate_maze_full(
+    width: usize,
+    height: usize,
+    rng: &mut impl Rng,
+) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>) {
     assert!(
         width >= 5 && height >= 5 && width % 2 == 1 && height % 2 == 1,
         "maze dimensions must be odd and at least five"
     );
     let mut map = NobiscuitMap::new(width, height);
-    let mut rooms = Vec::new();
-    let vertical = width >= height;
-    let extent = if vertical { width } else { height };
-    let corridor = if extent >= 13 {
-        // Gap = wall + three floor cells + wall. Keep both flanks wide enough
-        // for rooms and vary the split without creating huge or skinny rooms.
-        let positions: Vec<_> = (4..=extent - 9).step_by(2).collect();
-        let split = *positions.choose(rng).expect("hallway fits");
-        if vertical {
-            partition(0, 0, split + 1, height, &mut rooms, rng);
-            partition(split + 4, 0, width - split - 4, height, &mut rooms, rng);
-            Some(Room {
-                x: split + 1,
-                y: 1,
-                w: 3,
-                h: height - 2,
-            })
-        } else {
-            partition(0, 0, width, split + 1, &mut rooms, rng);
-            partition(0, split + 4, width, height - split - 4, &mut rooms, rng);
-            Some(Room {
-                x: 1,
-                y: split + 1,
-                w: width - 2,
-                h: 3,
-            })
-        }
-    } else {
-        partition(0, 0, width, height, &mut rooms, rng);
-        None
-    };
+    let (mut rooms, corridor) = layout(width, height, rng);
+    assign_roles(&mut rooms, rng);
+    let corridor_id = corridor.map(|_| rooms.len());
     let mut owner = vec![usize::MAX; width * height];
     for (i, r) in rooms.iter().chain(corridor.iter()).enumerate() {
         for y in r.y..r.y + r.h {
@@ -247,38 +721,25 @@ pub fn generate_maze(width: usize, height: usize, rng: &mut impl Rng) -> (Nobisc
             }
         }
     }
-    connect_regions(&mut map, &rooms, &owner, corridor.map(|_| rooms.len()), rng);
-    // Decorative glass/shoji stay solid on remaining partition walls; they
-    // never add graph edges or remove jambs beside an opening.
-    for y in 1..height - 1 {
-        for x in 1..width - 1 {
-            if map.get(x as i32, y as i32) != Some(TILE_WALL) {
-                continue;
-            }
-            let near_opening = DIRS4.iter().any(|&(dx, dy)| {
-                is_passable(map.get(x as i32 + dx, y as i32 + dy))
-                    && map.get(x as i32 + dx, y as i32 + dy) != Some(TILE_EMPTY)
-            });
-            let room_sides = DIRS4
-                .iter()
-                .filter(|&&(dx, dy)| {
-                    owner[(y as i32 + dy) as usize * width + (x as i32 + dx) as usize] != usize::MAX
-                })
-                .count();
-            if room_sides > 0 && !near_opening && rng.gen_bool(0.12) {
-                map.set(
-                    x,
-                    y,
-                    if rng.gen_bool(0.3) {
-                        TILE_SHOJI
-                    } else {
-                        TILE_WINDOW
-                    },
-                );
+    connect_regions(&mut map, &rooms, &owner, corridor_id, rng);
+    decorate_walls(&mut map, &owner, rng);
+
+    let mut kinds = vec![FloorKind::Wood; width * height];
+    for r in &rooms {
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                kinds[y * width + x] = r.role.floor_kind();
             }
         }
     }
-    debug_assert!(verify_connectivity(&map, width, height));
+    (map, rooms, kinds)
+}
+
+/// Simple entry point kept for tests and tooling; the game uses
+/// `generate_floor_full` so it also gets rooms and floor materials.
+#[allow(dead_code)]
+pub fn generate_maze(width: usize, height: usize, rng: &mut impl Rng) -> (NobiscuitMap, Vec<Room>) {
+    let (map, rooms, _) = generate_maze_full(width, height, rng);
     (map, rooms)
 }
 
@@ -444,8 +905,70 @@ fn generate_goal_floor(width: usize, height: usize) -> NobiscuitMap {
     map
 }
 
-/// Ordinary floors are connected by construction; stair placement cannot erase
-/// connections or rely on regeneration and wall-off repairs.
+/// Ordinary floors are connected by construction. Connectivity is verified
+/// in ALL builds (not just debug): if a generated floor ever fails the
+/// flood fill, the rng stream has advanced, so regenerating produces a
+/// different plan with the next seed state instead of shipping a broken
+/// floor (Issue #38).
+pub fn generate_floor_full(
+    width: usize,
+    height: usize,
+    floor_index: usize,
+    total_floors: usize,
+    rng: &mut impl Rng,
+) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>) {
+    if floor_index == total_floors - 1 && total_floors > 0 {
+        let map = generate_goal_floor(width, height);
+        return (map, Vec::new(), vec![FloorKind::Tatami; width * height]);
+    }
+    for _attempt in 0..100 {
+        let (mut map, rooms, kinds) = generate_maze_full(width, height, rng);
+        let mut in_room = vec![false; width * height];
+        for r in &rooms {
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    in_room[y * width + x] = true;
+                }
+            }
+        }
+        let mut empty = Vec::new();
+        let mut hallway = Vec::new();
+        for y in 1..height - 1 {
+            for x in 1..width - 1 {
+                if (x, y) == PLAYER_START || map.get(x as i32, y as i32) != Some(TILE_EMPTY) {
+                    continue;
+                }
+                empty.push((x, y));
+                if !in_room[y * width + x] {
+                    hallway.push((x, y));
+                }
+            }
+        }
+        let candidates = if hallway.len() >= 2 {
+            &mut hallway
+        } else {
+            &mut empty
+        };
+        candidates.shuffle(rng);
+        if floor_index > 0 {
+            if let Some((x, y)) = candidates.pop() {
+                map.set(x, y, TILE_STAIRS_DOWN);
+            }
+        }
+        if let Some((x, y)) = candidates.pop() {
+            map.set(x, y, TILE_STAIRS_UP);
+        }
+        if verify_connectivity(&map, width, height) {
+            return (map, rooms, kinds);
+        }
+        // Fall through and regenerate: rng state has advanced, so the next
+        // attempt is a different plan (seed-advance fallback).
+    }
+    unreachable!("house plan generation could not produce a connected floor in 100 attempts")
+}
+
+/// Simple entry point kept for tests and tooling; see `generate_maze`.
+#[allow(dead_code)]
 pub fn generate_floor(
     width: usize,
     height: usize,
@@ -453,39 +976,7 @@ pub fn generate_floor(
     total_floors: usize,
     rng: &mut impl Rng,
 ) -> NobiscuitMap {
-    if floor_index == total_floors - 1 {
-        return generate_goal_floor(width, height);
-    }
-    let (mut map, rooms) = generate_maze(width, height, rng);
-    let mut empty = Vec::new();
-    let mut hallway = Vec::new();
-    for y in 1..height - 1 {
-        for x in 1..width - 1 {
-            if (x, y) == PLAYER_START || map.get(x as i32, y as i32) != Some(TILE_EMPTY) {
-                continue;
-            }
-            empty.push((x, y));
-            if !rooms.iter().any(|r| r.contains(x, y)) {
-                hallway.push((x, y));
-            }
-        }
-    }
-    let candidates = if hallway.len() >= 2 {
-        &mut hallway
-    } else {
-        &mut empty
-    };
-    candidates.shuffle(rng);
-    if floor_index > 0 {
-        if let Some((x, y)) = candidates.pop() {
-            map.set(x, y, TILE_STAIRS_DOWN);
-        }
-    }
-    if let Some((x, y)) = candidates.pop() {
-        map.set(x, y, TILE_STAIRS_UP);
-    }
-    debug_assert!(verify_connectivity(&map, width, height));
-    map
+    generate_floor_full(width, height, floor_index, total_floors, rng).0
 }
 
 #[cfg(test)]
@@ -512,14 +1003,14 @@ mod tests {
         }
     }
 
-    /// The BSP layout is rooms + wide corridors, so 1-cell-wide passages (which
+    /// The layout is rooms + a width-2 corridor, so 1-cell-wide passages (which
     /// only come from door/window openings) must stay rare.
     #[test]
     fn no_one_wide_dfs_corridors() {
         for seed in 0..40u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             for &(w, h) in &[(31, 25), (61, 45)] {
-                // Ground floor uses the BSP layout (not the template).
+                // Ground floor uses the generated layout (not the template).
                 let map = generate_floor(w, h, 0, 3, &mut rng);
                 let mut empties = 0usize;
                 let mut one_wide = 0usize;
@@ -592,5 +1083,93 @@ mod tests {
                 assert!(verify_connectivity(&map, w, h));
             }
         }
+    }
+
+    /// Room interiors stay in the scale band chosen under the owner's
+    /// 2026-12-28 ruling (3-5 wide x 3-4 high, corridor-band side rooms
+    /// 2 high: tatami-module sized, furniture fits, no hall-scale rooms),
+    /// and the distribution actually produces smaller rooms too.
+    #[test]
+    fn room_interiors_stay_in_scale_band() {
+        let mut saw_small = false;
+        let mut areas = std::collections::HashSet::new();
+        for seed in 0..60u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            for &(w, h) in &[(15, 13), (31, 25), (61, 45), (121, 91)] {
+                let (_, rooms) = generate_maze(w, h, &mut rng);
+                assert!(!rooms.is_empty());
+                for r in &rooms {
+                    assert!(
+                        (3..=5).contains(&r.w) && (2..=4).contains(&r.h),
+                        "room {}x{} out of band seed={seed} {w}x{h}",
+                        r.w,
+                        r.h
+                    );
+                    areas.insert(r.area());
+                    if r.area() <= 12 {
+                        saw_small = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_small, "no smaller (<=12 cell) rooms were generated");
+        assert!(areas.len() >= 4, "room areas barely vary: {areas:?}");
+    }
+
+    /// Every generated floor assigns exactly one genkan (the spawn room),
+    /// one living room, and — when the floor has enough rooms — the water
+    /// roles. Floor materials follow the roles.
+    #[test]
+    fn roles_assigned_per_floor() {
+        for seed in 0..60u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            for &(w, h) in &[(31, 25), (61, 45)] {
+                let (_, rooms, kinds) = generate_maze_full(w, h, &mut rng);
+                let count = |role: RoomRole| rooms.iter().filter(|r| r.role == role).count();
+                assert_eq!(count(RoomRole::Genkan), 1, "seed={seed} {w}x{h}");
+                assert_eq!(count(RoomRole::Living), 1, "seed={seed} {w}x{h}");
+                assert!(count(RoomRole::Toilet) >= 1, "seed={seed} {w}x{h}");
+                assert!(count(RoomRole::Bath) >= 1, "seed={seed} {w}x{h}");
+                assert!(count(RoomRole::Kitchen) >= 1, "seed={seed} {w}x{h}");
+                let genkan = rooms.iter().find(|r| r.role == RoomRole::Genkan).unwrap();
+                assert!(genkan.contains(PLAYER_START.0, PLAYER_START.1));
+                for r in &rooms {
+                    assert_eq!(
+                        kinds[r.y * w + r.x],
+                        r.role.floor_kind(),
+                        "floor kind mismatch seed={seed} {w}x{h}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Door type is a function of the role pair, symmetric by construction.
+    #[test]
+    fn door_type_follows_role_pair() {
+        let mk = |role: RoomRole| Room {
+            x: 0,
+            y: 0,
+            w: 3,
+            h: 2,
+            role,
+        };
+        let rooms = vec![
+            mk(RoomRole::Genkan),
+            mk(RoomRole::Living),
+            mk(RoomRole::Kitchen),
+            mk(RoomRole::Bath),
+            mk(RoomRole::Bedroom),
+        ];
+        assert_eq!(door_for(&rooms, None, 0, 1), TILE_DOOR_GENKAN);
+        assert_eq!(door_for(&rooms, None, 1, 0), TILE_DOOR_GENKAN);
+        assert_eq!(door_for(&rooms, None, 3, 4), TILE_DOOR_TOILET);
+        assert_eq!(door_for(&rooms, None, 4, 3), TILE_DOOR_TOILET);
+        assert_eq!(door_for(&rooms, None, 2, 4), TILE_DOOR_KITCHEN);
+        assert_eq!(door_for(&rooms, None, 1, 4), TILE_DOOR_FUSUMA);
+        // Windows never serve water rooms or the genkan.
+        assert!(window_allowed(&rooms, None, 1, 4));
+        assert!(!window_allowed(&rooms, None, 2, 4));
+        assert!(!window_allowed(&rooms, None, 0, 1));
     }
 }

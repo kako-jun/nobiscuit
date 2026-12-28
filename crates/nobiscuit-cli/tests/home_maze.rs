@@ -94,7 +94,7 @@ fn rooms_remain_separate_after_closing_openings() {
         let mut occupied = HashSet::new();
         let mut regions = HashSet::new();
         for r in rooms {
-            assert!((3..=9).contains(&r.w) && (3..=9).contains(&r.h));
+            assert!((3..=5).contains(&r.w) && (2..=4).contains(&r.h));
             let id = l[r.y * w + r.x];
             assert!(regions.insert(id), "merged rooms seed={seed} {w}x{h}");
             for y in r.y..r.y + r.h {
@@ -165,31 +165,42 @@ fn no_isolated_pillars_after_doors_open() {
     });
 }
 #[test]
-fn room_to_room_routes_include_window() {
-    room_routes(TILE_WINDOW_PASS);
-}
-#[test]
 fn room_to_room_routes_include_door() {
-    room_routes(TILE_DOOR_FUSUMA);
-}
-fn room_routes(kind: u8) {
     samples(|m, r, seed, w, h| {
         let l = labels(m, false);
         let ids: HashSet<_> = r.iter().map(|r| l[r.y * w + r.x]).collect();
         assert!(
-            links(m).iter().any(|&(a, b, t, _, _)| ids.contains(&a)
-                && ids.contains(&b)
-                && if kind == TILE_WINDOW_PASS {
-                    t == kind
-                } else {
-                    door(t)
-                }),
+            links(m)
+                .iter()
+                .any(|&(a, b, t, _, _)| ids.contains(&a) && ids.contains(&b) && door(t)),
             "missing room route seed={seed} {w}x{h}"
         );
     });
 }
 #[test]
-fn long_hallway_has_two_distinct_doors_each_side() {
+fn window_routes_exist_across_seeds() {
+    // Windows are extra loops between living/bedroom space only, so they
+    // are not guaranteed on every single floor — but across seeds at the
+    // standard size they must be a regular feature, not a rarity.
+    let mut with_window = 0;
+    for seed in 0..40 {
+        let (m, r) = maze::generate_maze(31, 25, &mut StdRng::seed_from_u64(seed));
+        let l = labels(&m, false);
+        let ids: HashSet<_> = r.iter().map(|r| l[r.y * 31 + r.x]).collect();
+        if links(&m)
+            .iter()
+            .any(|&(a, b, t, _, _)| ids.contains(&a) && ids.contains(&b) && t == TILE_WINDOW_PASS)
+        {
+            with_window += 1;
+        }
+    }
+    assert!(
+        with_window >= 30,
+        "only {with_window}/40 floors had a window route"
+    );
+}
+#[test]
+fn corridor_is_width_two_with_doors_each_side() {
     samples(|m, r, seed, w, h| {
         if w.min(h) < 19 || w.max(h) < 25 {
             return;
@@ -202,49 +213,38 @@ fn long_hallway_has_two_distinct_doors_each_side() {
             .filter(|(_, id)| **id != usize::MAX && !ids.contains(id))
             .map(|(i, _)| (i % w, i / w))
             .collect();
-        assert!(!hall.is_empty());
+        assert!(!hall.is_empty(), "no corridor seed={seed} {w}x{h}");
+        let hall_id = l[hall[0].1 * w + hall[0].0];
         let x0 = hall.iter().map(|p| p.0).min().unwrap();
         let x1 = hall.iter().map(|p| p.0).max().unwrap();
         let y0 = hall.iter().map(|p| p.1).min().unwrap();
         let y1 = hall.iter().map(|p| p.1).max().unwrap();
-        let vertical = x1 - x0 == 2;
-        assert!(if vertical {
-            y1 - y0 + 1 >= 9
-        } else {
-            y1 - y0 == 2 && x1 - x0 + 1 >= 9
-        });
+        // Issue #4 corridor width is 1-2: the reserved band is 2 cells
+        // high and a long run, but it no longer spans wall to wall.
+        assert_eq!(y1 - y0, 1, "corridor not 2 high seed={seed} {w}x{h}");
+        assert!(x1 - x0 + 1 >= 8, "corridor too short seed={seed} {w}x{h}");
+        assert!(
+            x0 > 1 || x1 < w - 2,
+            "corridor still spans wall to wall seed={seed} {w}x{h}"
+        );
         let mut sides = [HashSet::new(), HashSet::new()];
-        for (a, b, t, x, y) in links(m) {
-            if !door(t) {
+        for (a, b, t, _, y) in links(m) {
+            if !door(t) || (a != hall_id && b != hall_id) {
                 continue;
             }
-            let side = if vertical {
-                if x + 1 == x0 {
-                    Some(0)
-                } else if x == x1 + 1 {
-                    Some(1)
-                } else {
-                    None
-                }
-            } else if y + 1 == y0 {
-                Some(0)
+            let room = if a == hall_id { b } else { a };
+            if !ids.contains(&room) {
+                continue;
+            }
+            if y + 1 == y0 {
+                sides[0].insert(room);
             } else if y == y1 + 1 {
-                Some(1)
-            } else {
-                None
-            };
-            if let Some(s) = side {
-                if ids.contains(&a) {
-                    sides[s].insert(a);
-                }
-                if ids.contains(&b) {
-                    sides[s].insert(b);
-                }
+                sides[1].insert(room);
             }
         }
         assert!(
             sides.iter().all(|s| s.len() >= 2),
-            "hall doors seed={seed} {w}x{h}"
+            "corridor doors seed={seed} {w}x{h}: {sides:?}"
         );
     });
 }
@@ -483,7 +483,7 @@ fn sprite_pixels_occlude_frame_but_transparent_holes_do_not() {
             &mut fb,
             std::slice::from_ref(&s),
             &rays,
-            &textures::NobiscuitTextures,
+            &textures::NobiscuitTextures::default(),
             20.0,
         );
         let before = pixels(&fb);
@@ -560,7 +560,7 @@ fn frames_cover_background_sprites_only_outside_opening() {
         &mut fb,
         std::slice::from_ref(&sprite),
         &rays,
-        &textures::NobiscuitTextures,
+        &textures::NobiscuitTextures::default(),
         20.0,
     );
     let before = pixels(&fb);
@@ -591,6 +591,7 @@ fn doors_close_at_distance_three_while_windows_remain_open() {
         floors: vec![game::Floor {
             map: m,
             sprites: vec![],
+            floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
         }],
         current_floor: 0,
     };
@@ -642,4 +643,151 @@ fn one_floor_start_reaches_goal_without_crossing_void() {
     for sprite in world.current_sprites() {
         assert_eq!(regions[sprite.y as usize * 15 + sprite.x as usize], start);
     }
+}
+
+#[test]
+fn every_region_has_a_door_entrance() {
+    // Absolute rule (kako, 2026-12-28): openings are type-consistent and
+    // no room's only entrance is a window. Windows may only appear as
+    // extra connections on top of a door.
+    samples(|m, _, seed, w, h| {
+        let l = labels(m, false);
+        let mut regions: HashSet<usize> =
+            l.iter().copied().filter(|&id| id != usize::MAX).collect();
+        let mut with_door: HashSet<usize> = HashSet::new();
+        for (a, b, t, _, _) in links(m) {
+            regions.insert(a);
+            regions.insert(b);
+            if door(t) {
+                with_door.insert(a);
+                with_door.insert(b);
+            }
+        }
+        for id in regions {
+            assert!(
+                with_door.contains(&id),
+                "region {id} has no door seed={seed} {w}x{h}"
+            );
+        }
+    });
+}
+
+#[test]
+fn roles_present_and_doors_follow_roles() {
+    use maze::RoomRole;
+    for seed in 0..40 {
+        for &(w, h) in &[(31, 25), (61, 45)] {
+            let (m, rooms) = maze::generate_maze(w, h, &mut StdRng::seed_from_u64(seed));
+            let count = |role: RoomRole| rooms.iter().filter(|r| r.role == role).count();
+            assert_eq!(count(RoomRole::Genkan), 1, "seed={seed} {w}x{h}");
+            assert_eq!(count(RoomRole::Living), 1, "seed={seed} {w}x{h}");
+            assert!(count(RoomRole::Toilet) >= 1, "seed={seed} {w}x{h}");
+            assert!(count(RoomRole::Bath) >= 1, "seed={seed} {w}x{h}");
+            assert!(count(RoomRole::Kitchen) >= 1, "seed={seed} {w}x{h}");
+            // A genkan door must appear (spawn room opens through it), and
+            // toilet doors must serve the water rooms: check via links and
+            // the closed-opening region labels.
+            let l = labels(&m, false);
+            let role_at = |label: usize| {
+                rooms
+                    .iter()
+                    .find(|r| l[r.y * w + r.x] == label)
+                    .map(|r| r.role)
+            };
+            let mut saw_genkan_door = false;
+            for (a, b, t, _, _) in links(&m) {
+                let roles = [role_at(a), role_at(b)];
+                let expected = if roles.contains(&Some(RoomRole::Genkan)) {
+                    Some(TILE_DOOR_GENKAN)
+                } else if roles
+                    .iter()
+                    .any(|r| matches!(r, Some(RoomRole::Toilet) | Some(RoomRole::Bath)))
+                {
+                    Some(TILE_DOOR_TOILET)
+                } else if roles.contains(&Some(RoomRole::Kitchen)) {
+                    Some(TILE_DOOR_KITCHEN)
+                } else if roles.iter().all(|r| r.is_some()) {
+                    Some(TILE_DOOR_FUSUMA)
+                } else {
+                    None // corridor side: rule depends on the room side only
+                };
+                if let Some(expected) = expected {
+                    if door(t) {
+                        assert_eq!(
+                            t, expected,
+                            "door type mismatch seed={seed} {w}x{h} roles={roles:?}"
+                        );
+                    }
+                }
+                if t == TILE_DOOR_GENKAN {
+                    saw_genkan_door = true;
+                }
+                if t == TILE_WINDOW_PASS {
+                    // Windows only between living/bedroom space (or corridor).
+                    for r in roles.iter().flatten() {
+                        assert!(
+                            matches!(r, RoomRole::Living | RoomRole::Bedroom),
+                            "window into {r:?} seed={seed} {w}x{h}"
+                        );
+                    }
+                }
+            }
+            assert!(saw_genkan_door, "no genkan door seed={seed} {w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn release_mode_connectivity_over_many_seeds() {
+    // This test binary is also run with `cargo test --release` in CI; the
+    // oracle is the independent label flood fill above, not the
+    // generator's own connectivity check. generate_floor itself verifies
+    // connectivity in all build modes and regenerates on failure (#38).
+    for seed in 0..60 {
+        for &(w, h) in &[(15, 13), (31, 25), (61, 45), (121, 91)] {
+            for floor in 0..3 {
+                let m = maze::generate_floor(w, h, floor, 3, &mut StdRng::seed_from_u64(seed));
+                let l = labels(&m, true);
+                // Ordinary floors start at (1,1); the goal floor's entrance
+                // is its down-stair.
+                let start = if floor == 2 {
+                    let pos = cells(&m)
+                        .iter()
+                        .position(|&t| t == TILE_STAIRS_DOWN)
+                        .expect("goal floor has no down stair");
+                    l[pos]
+                } else {
+                    l[w + 1]
+                };
+                assert_ne!(start, usize::MAX, "spawn sealed seed={seed} {w}x{h}");
+                assert!(
+                    l.iter()
+                        .filter(|&&id| id != usize::MAX)
+                        .all(|&id| id == start),
+                    "disconnected floor seed={seed} {w}x{h} floor={floor}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn decorative_shoji_form_runs_not_scatter() {
+    // Decorative shoji must appear as runs of >= 2 along a wall (one
+    // continuous unit), never as isolated single cells, and decorative
+    // glass windows must not appear on interior walls at all.
+    samples(|m, _, seed, w, h| {
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let t = m.get(x as i32, y as i32).unwrap();
+                assert_ne!(t, TILE_WINDOW, "interior glass window seed={seed} {w}x{h}");
+                if t == TILE_SHOJI {
+                    let run = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .iter()
+                        .any(|&(dx, dy)| m.get(x as i32 + dx, y as i32 + dy) == Some(TILE_SHOJI));
+                    assert!(run, "isolated shoji at {x},{y} seed={seed} {w}x{h}");
+                }
+            }
+        }
+    });
 }

@@ -112,12 +112,13 @@ const TILE_WINDOW_PASS:  u8 = 12;
 | Pickup distance | 0.5 | World units to pick up item |
 | Minimap scale | 2 | Pixels per map tile |
 | Minimap alpha | 0.4 | Overlay transparency |
-| BSP room interior | 3–9 cells per axis | Split until bounded; no fixed depth cutoff |
-| Main hallway | Width 3 | Reserved strip with intact walls and entrances on both sides |
-| Standard hallway guarantee | Map ≥25×19 | Length ≥9, at least two room entrances on each side |
-| Shared-wall openings | 1 per region pair | Kept away from corners; jambs preserved |
-| Extra loop connections | ~15% | Remaining region pairs, rounded up; at least two room-room links where possible |
-| Connectivity repairs | None | Single connected region graph; stairs cannot be removed by fallback |
+| Room interior | Width 3–5, height 3–4 cells (2 for corridor-band side rooms) | Scale set by the owner's 2026-12-28 ruling (Nobi-house likeness over Issue #4's original dimensions); axes segmented by random compositions of pitches 4–6 (width) / 4–5 (height) so smaller rooms occur; rooms are structured with tatami modules and role furniture so they do not read as empty halls |
+| Room roles | 1 genkan, 1 living, water set (toilet/bath/kitchen), rest bedrooms | Assigned per floor; extra water sets every 24 rooms. Roles decide door type and floor material |
+| Main corridor | Width 2, partial span | Reserved band covering part of the floor (not wall to wall); at least two room entrances on each side on standard maps |
+| Shared-wall openings | 1 per region pair | Jambs preserved; opening type is consistent (door<->door, window<->window, never mixed) |
+| Extra loop connections | ~30% | Dead-end regions get a second opening first; loops between living/bedroom space may be windows |
+| Connectivity | Verified in all builds | On failure, regenerate with the advanced rng stream (seed-advance fallback), up to 100 attempts |
+| Floor materials | Tatami / Wood / Water / Stone | Derived from room roles; carried per floor alongside the map |
 
 ## Tile Types
 
@@ -127,7 +128,7 @@ const TILE_WINDOW_PASS:  u8 = 12;
 | 1 | TILE_WALL | Yes | Solid wall (termray-reserved) |
 | 2 | TILE_VOID | Yes* | Non-existent cell (not wall, not floor). Rays return `Some(RayHit{tile: TILE_VOID})` — no wall, floor, or ceiling drawn (column stays black). termray-reserved |
 | 3 | TILE_GOAL | No | Exit marker |
-| 4 | TILE_WINDOW | Yes | Glass pane with wooden frame. Upper/lower 15% are wall texture |
+| 4 | TILE_WINDOW | Yes | Glass pane with wooden frame. Upper/lower 15% are wall texture. No longer placed decoratively on interior walls (#38); pass-through windows use TILE_WINDOW_PASS |
 | 5 | TILE_STAIRS_UP | No | Stairs to upper floor |
 | 6 | TILE_STAIRS_DOWN | No | Stairs to lower floor |
 | 7 | TILE_DOOR_FUSUMA | Yes** | Fusuma (sliding paper door). White washi + metal pull |
@@ -149,6 +150,10 @@ const TILE_WINDOW_PASS:  u8 = 12;
 | 2 | SPRITE_GOAL | Sphere with highlight (8x7 AA) | 0.25 | Floating |
 | 3 | SPRITE_STAIRS_UP | Upward arrow (6x6 AA) | 0.3 | Floor level |
 | 4 | SPRITE_STAIRS_DOWN | Downward arrow (6x6 AA) | 0.3 | Floor level |
+| 5 | SPRITE_DESK | Desk (8x7 AA) | 0.45 | Living rooms and bedrooms (role furniture, #38) |
+| 6 | SPRITE_TANSU | Chest of drawers (8x7 AA) | 0.8 | Bedrooms (role furniture, #38) |
+| 7 | SPRITE_TV | Television (8x7 AA) | 0.5 | Living room (role furniture, #38) |
+| 8 | SPRITE_FRIDGE | Refrigerator (8x7 AA) | 0.85 | Kitchen (role furniture, #38) |
 
 ## Wall Texture Features
 

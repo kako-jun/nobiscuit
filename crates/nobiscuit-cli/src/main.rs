@@ -236,7 +236,10 @@ fn main() {
                             .camera
                             .cast_all_rays(current_map, num_rays, MAX_DEPTH);
 
-                        let tex = NobiscuitTextures;
+                        let tex = NobiscuitTextures::with_floor_kinds(
+                            world.current_floor_kinds(),
+                            current_map.width(),
+                        );
 
                         // Floor and ceiling
                         render_floor_ceiling(

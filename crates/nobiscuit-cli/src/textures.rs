@@ -3,50 +3,93 @@
 //! Plugs into termray via the [`WallTexturer`], [`FloorTexturer`] and
 //! [`SpriteArt`] traits.
 
+use std::rc::Rc;
+
 use termray::{Color, FloorTexturer, HitSide, SpriteArt, SpriteDef, TileType, WallTexturer};
 
-use crate::game::{SPRITE_BISCUIT, SPRITE_GOAL, SPRITE_STAIRS_DOWN, SPRITE_STAIRS_UP};
+use crate::game::{
+    SPRITE_BISCUIT, SPRITE_DESK, SPRITE_FRIDGE, SPRITE_GOAL, SPRITE_STAIRS_DOWN, SPRITE_STAIRS_UP,
+    SPRITE_TANSU, SPRITE_TV,
+};
 use crate::tiles::{
-    TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_SHOJI,
+    FloorKind, TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_SHOJI,
     TILE_WINDOW,
 };
 
-pub struct NobiscuitTextures;
+/// Texture provider. Carries the current floor's per-cell floor materials
+/// (Issue #38): termray's `FloorTexturer` only receives world coordinates,
+/// so the role-derived materials are handed over alongside the map.
+#[derive(Default)]
+pub struct NobiscuitTextures {
+    floor_kinds: Option<Rc<Vec<FloorKind>>>,
+    floor_width: usize,
+}
+
+impl NobiscuitTextures {
+    pub fn with_floor_kinds(kinds: Rc<Vec<FloorKind>>, width: usize) -> Self {
+        Self {
+            floor_kinds: Some(kinds),
+            floor_width: width,
+        }
+    }
+
+    fn floor_kind_at(&self, world_x: f64, world_y: f64) -> FloorKind {
+        let (Some(kinds), true) = (&self.floor_kinds, self.floor_width > 0) else {
+            return FloorKind::Tatami;
+        };
+        let x = world_x.floor() as i32;
+        let y = world_y.floor() as i32;
+        if x < 0 || y < 0 || (x as usize) >= self.floor_width {
+            return FloorKind::Tatami;
+        }
+        kinds
+            .get(y as usize * self.floor_width + x as usize)
+            .copied()
+            .unwrap_or(FloorKind::Tatami)
+    }
+}
 
 // ---------------- Wall texturing ----------------
 
 fn wall_texture(wall_x: f64, wall_y: f64, side: HitSide, brightness: f64, tile_hash: u32) -> Color {
+    // Anime-2005 palette approximations (Issue #38): cream walls
+    // (#F2EAD8), with the dark-wood members (#6B4A2F) expressed through
+    // the nageshi rail and baseboard darkening below.
     let (base_r, base_g, base_b) = match side {
-        HitSide::Vertical => (180.0, 140.0, 100.0),
-        HitSide::Horizontal => (160.0, 125.0, 85.0),
+        HitSide::Vertical => (242.0, 234.0, 216.0),
+        HitSide::Horizontal => (233.0, 223.0, 201.0),
     };
-    let hue_shift = ((tile_hash % 30) as f64 - 15.0) * 0.3;
+    // Per-tile variation is kept faint: a strong per-cell rhythm was what
+    // made flat walls read as a row of pillars.
+    let hue_shift = ((tile_hash % 10) as f64 - 5.0) * 0.3;
 
+    // A real pillar line only on every third tile; ordinary tile edges
+    // are nearly invisible so walls read as continuous surfaces.
     let groove = if !(0.04..=0.96).contains(&wall_x) {
-        0.55
+        if tile_hash % 3 == 0 { 0.5 } else { 0.93 }
     } else if !(0.08..=0.92).contains(&wall_x) {
-        0.75
+        0.97
     } else {
         1.0
     };
-    let nageshi = if (wall_y - 0.35).abs() < 0.015 {
-        0.6
-    } else if (wall_y - 0.35).abs() < 0.03 {
+    let nageshi = if (wall_y - 0.35).abs() < 0.02 {
+        0.55
+    } else if (wall_y - 0.35).abs() < 0.035 {
         0.8
     } else {
         1.0
     };
     let baseboard = if wall_y > 0.92 {
-        0.65
+        0.6
     } else if wall_y > 0.88 {
         0.8
     } else {
         1.0
     };
-    let grain_freq = 12.0 + (tile_hash % 5) as f64;
-    let grain = 0.92 + 0.08 * (wall_x * grain_freq * std::f64::consts::PI).sin();
+    let grain_freq = 6.0 + (tile_hash % 3) as f64;
+    let grain = 0.97 + 0.03 * (wall_x * grain_freq * std::f64::consts::PI).sin();
     let plank = if (wall_y * 3.0).fract() < 0.02 && wall_y > 0.05 && wall_y < 0.85 {
-        0.85
+        0.92
     } else {
         1.0
     };
@@ -209,8 +252,8 @@ fn kitchen_door_texture(
         return Color::rgb(r, g, b);
     }
     let (base_r, base_g, base_b) = (160.0, 120.0, 80.0);
-    let grain_freq = 12.0 + (tile_hash % 5) as f64;
-    let grain = 0.92 + 0.08 * (wall_x * grain_freq * std::f64::consts::PI).sin();
+    let grain_freq = 6.0 + (tile_hash % 3) as f64;
+    let grain = 0.97 + 0.03 * (wall_x * grain_freq * std::f64::consts::PI).sin();
     let r = (base_r * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
     let g = (base_g * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
     let b = (base_b * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
@@ -243,8 +286,8 @@ fn toilet_door_texture(
         return Color::rgb(r, g, b);
     }
     let (base_r, base_g, base_b) = (140.0, 110.0, 70.0);
-    let grain_freq = 12.0 + (tile_hash % 5) as f64;
-    let grain = 0.92 + 0.08 * (wall_x * grain_freq * std::f64::consts::PI).sin();
+    let grain_freq = 6.0 + (tile_hash % 3) as f64;
+    let grain = 0.97 + 0.03 * (wall_x * grain_freq * std::f64::consts::PI).sin();
     let r = (base_r * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
     let g = (base_g * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
     let b = (base_b * brightness * side_factor * grain).clamp(0.0, 255.0) as u8;
@@ -305,52 +348,93 @@ impl WallTexturer for NobiscuitTextures {
 
 // ---------------- Floor / ceiling texturing ----------------
 
-fn floor_tile_color(wx: f64, wy: f64, base: Color, brightness: f64) -> Color {
-    let tile_size = 1.0;
-    let tx = (wx / tile_size).fract().abs();
-    let ty = (wy / tile_size).fract().abs();
-    let grid_width = 0.04;
-    let on_grid =
-        tx < grid_width || tx > (1.0 - grid_width) || ty < grid_width || ty > (1.0 - grid_width);
-    let plank_line = (ty * 6.0).fract() < 0.08;
+fn cell_hash(wx: f64, wy: f64) -> u32 {
     let tile_ix = wx.floor() as u32;
     let tile_iy = wy.floor() as u32;
-    let hash = tile_ix.wrapping_mul(2654435761) ^ tile_iy.wrapping_mul(2246822519);
-    let variation = 0.9 + 0.1 * ((hash % 100) as f64 / 100.0);
-    if on_grid {
-        base.darken(brightness * 0.4)
-    } else if plank_line {
-        base.darken(brightness * variation * 0.75)
-    } else {
-        base.darken(brightness * variation)
-    }
+    tile_ix.wrapping_mul(2654435761) ^ tile_iy.wrapping_mul(2246822519)
+}
+
+/// Per-material floor colouring (Issue #38). Bases are anime-2005 palette
+/// approximations: tatami #C6BE7E, corridor/kitchen boards #9A6B42, wet
+/// areas pale tile, genkan stone #9B968C.
+fn floor_kind_color(kind: FloorKind, wx: f64, wy: f64, brightness: f64) -> Color {
+    let base = match kind {
+        FloorKind::Tatami => Color::rgb(198, 190, 126),
+        FloorKind::Wood => Color::rgb(154, 107, 66),
+        FloorKind::Water => Color::rgb(176, 196, 200),
+        FloorKind::Stone => Color::rgb(155, 150, 140),
+    };
+    let tx = wx.fract().abs();
+    let ty = wy.fract().abs();
+    let on_grid = tx < 0.045 || tx > 0.955 || ty < 0.045 || ty > 0.955;
+    let hash = cell_hash(wx, wy);
+    let variation = 0.95 + 0.05 * ((hash % 100) as f64 / 100.0);
+    let factor = match kind {
+        // Tatami edging is dark (deep green-brown): strong cell borders.
+        FloorKind::Tatami => {
+            if on_grid {
+                0.45
+            } else {
+                variation
+            }
+        }
+        FloorKind::Wood => {
+            let plank_line = (ty * 6.0).fract() < 0.08;
+            if plank_line {
+                variation * 0.75
+            } else if on_grid {
+                variation * 0.88
+            } else {
+                variation
+            }
+        }
+        FloorKind::Water => {
+            let checker = if (wx.floor() + wy.floor()) as i32 % 2 == 0 {
+                0.96
+            } else {
+                1.0
+            };
+            if on_grid {
+                checker * 0.7
+            } else {
+                checker * variation
+            }
+        }
+        FloorKind::Stone => {
+            let rough = 0.88 + 0.12 * ((hash % 100) as f64 / 100.0);
+            if on_grid { rough * 0.8 } else { rough }
+        }
+    };
+    base.darken(brightness * factor)
 }
 
 fn ceiling_tile_color(wx: f64, wy: f64, base: Color, brightness: f64) -> Color {
-    let tx = (wx * 0.5).fract().abs();
-    let ty = (wy * 0.5).fract().abs();
-    let on_grid = !(0.02..=0.98).contains(&tx) || !(0.02..=0.98).contains(&ty);
+    // Panels span 4 cells and the seams are only lightly darkened, like
+    // the dark wood trim line where ceiling meets wall — not a grid of
+    // separate tiles.
+    let tx = (wx * 0.25).fract().abs();
+    let ty = (wy * 0.25).fract().abs();
+    let on_grid = !(0.03..=0.97).contains(&tx) || !(0.03..=0.97).contains(&ty);
     if on_grid {
-        base.darken(brightness * 0.7)
+        base.darken(brightness * 0.78)
     } else {
         base.darken(brightness)
     }
 }
 
-const FLOOR_BASE: Color = Color {
-    r: 74,
-    g: 60,
-    b: 40,
-};
+/// Warm off-white indoor ceiling (#EFE9DC). The previous sky blue
+/// (135, 206, 235) read as open sky and was a major reason the interior
+/// did not read as a house (Issue #38).
 const CEILING_BASE: Color = Color {
-    r: 135,
-    g: 206,
-    b: 235,
+    r: 239,
+    g: 233,
+    b: 220,
 };
 
 impl FloorTexturer for NobiscuitTextures {
     fn sample_floor(&self, world_x: f64, world_y: f64, brightness: f64) -> Color {
-        floor_tile_color(world_x, world_y, FLOOR_BASE, brightness)
+        let kind = self.floor_kind_at(world_x, world_y);
+        floor_kind_color(kind, world_x, world_y, brightness)
     }
 
     fn sample_ceiling(&self, world_x: f64, world_y: f64, brightness: f64) -> Color {
@@ -388,6 +472,38 @@ static STAIRS_DOWN_DEF: SpriteDef = SpriteDef {
     float_offset_scale: 0.0,
 };
 
+static DESK_DEF: SpriteDef = SpriteDef {
+    pattern: &[
+        "..####..", ".######.", "########", "#......#", "#.####.#", "#.#..#.#", "#.#..#.#",
+    ],
+    height_scale: 0.45,
+    float_offset_scale: 0.0,
+};
+
+static TANSU_DEF: SpriteDef = SpriteDef {
+    pattern: &[
+        "########", "#.####.#", "########", "#.####.#", "########", "#.####.#", "########",
+    ],
+    height_scale: 0.8,
+    float_offset_scale: 0.0,
+};
+
+static TV_DEF: SpriteDef = SpriteDef {
+    pattern: &[
+        "########", "#++++++#", "#++++++#", "########", "...##...", "..####..", "........",
+    ],
+    height_scale: 0.5,
+    float_offset_scale: 0.0,
+};
+
+static FRIDGE_DEF: SpriteDef = SpriteDef {
+    pattern: &[
+        "########", "##....##", "########", "##....##", "##....##", "##....##", "########",
+    ],
+    height_scale: 0.85,
+    float_offset_scale: 0.0,
+};
+
 static FALLBACK_DEF: SpriteDef = SpriteDef {
     pattern: &["..##..", ".####.", "######", ".####.", "..##.."],
     height_scale: 0.25,
@@ -401,6 +517,10 @@ impl SpriteArt for NobiscuitTextures {
             SPRITE_GOAL => &GOAL_DEF,
             SPRITE_STAIRS_UP => &STAIRS_UP_DEF,
             SPRITE_STAIRS_DOWN => &STAIRS_DOWN_DEF,
+            SPRITE_DESK => &DESK_DEF,
+            SPRITE_TANSU => &TANSU_DEF,
+            SPRITE_TV => &TV_DEF,
+            SPRITE_FRIDGE => &FRIDGE_DEF,
             _ => &FALLBACK_DEF,
         })
     }
@@ -411,7 +531,54 @@ impl SpriteArt for NobiscuitTextures {
             SPRITE_GOAL => Color::rgb(50, 220, 50),
             SPRITE_STAIRS_UP => Color::rgb(200, 150, 50),
             SPRITE_STAIRS_DOWN => Color::rgb(150, 100, 30),
+            SPRITE_DESK => Color::rgb(140, 100, 60),
+            SPRITE_TANSU => Color::rgb(110, 75, 45),
+            SPRITE_TV => Color::rgb(60, 60, 70),
+            SPRITE_FRIDGE => Color::rgb(225, 228, 230),
             _ => Color::rgb(255, 255, 255),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termray::{FloorTexturer, HitSide, WallTexturer};
+
+    #[test]
+    fn ceiling_is_warm_indoor_off_white() {
+        let tex = NobiscuitTextures::default();
+        // (2.5, 2.5) is away from the 4-cell panel seams.
+        assert_eq!(tex.sample_ceiling(2.5, 2.5, 1.0), Color::rgb(239, 233, 220));
+    }
+
+    #[test]
+    fn wall_base_is_cream_not_brown() {
+        let tex = NobiscuitTextures::default();
+        let c = tex.sample_wall(1, 0.5, 0.5, HitSide::Vertical, 1.0, 1);
+        assert!(c.r > 200 && c.g > 190 && c.b > 170, "wall too dark: {c:?}");
+    }
+
+    #[test]
+    fn floor_materials_differ_by_kind() {
+        let kinds = Rc::new(vec![
+            FloorKind::Tatami,
+            FloorKind::Wood,
+            FloorKind::Water,
+            FloorKind::Stone,
+        ]);
+        let tex = NobiscuitTextures::with_floor_kinds(kinds, 4);
+        let tatami = tex.sample_floor(0.5, 0.5, 1.0);
+        let wood = tex.sample_floor(1.5, 0.5, 1.0);
+        let water = tex.sample_floor(2.5, 0.5, 1.0);
+        let stone = tex.sample_floor(3.5, 0.5, 1.0);
+        let all = [tatami, wood, water, stone];
+        for i in 0..all.len() {
+            for j in i + 1..all.len() {
+                assert_ne!(all[i], all[j], "floor kinds {i} and {j} look identical");
+            }
+        }
+        // Tatami is the straw colour, water tiles are pale blue-grey.
+        assert!(tatami.r > tatami.b && water.b >= water.r);
     }
 }
