@@ -2,7 +2,7 @@
 
 TUI raycasting 3D maze game. DOOM-style first-person perspective rendered entirely in the terminal using half-block characters and 24-bit true color.
 
-Inspired by Doraemon's "Home Maze" episode — wander through an endless house, eat biscuits to survive, find the exit.
+Inspired by Doraemon's "Home Maze" episode — wander through an endless house, eat biscuits to survive, and find the garagara: it was in your room for the opening lottery, but once the game starts it has moved to some other bedroom, somewhere in the house, and nobody tells you where.
 
 ## Features
 
@@ -24,16 +24,19 @@ Inspired by Doraemon's "Home Maze" episode — wander through an endless house, 
   warm off-white ceiling
 - Real staircases: a landing-steps-landing run reserved at the same (x, y) on both
   floors of a boundary, with sloped floors via a HeightMap — you walk up and down,
-  turning back mid-flight works, and the goal floor is generated around its stairwell
+  turning back mid-flight works, on every floor alike
 - Wrap-around (torus) floors: the left/right and top/bottom edges connect, so the
   house has no perimeter to navigate by — seam crossings are ordinary paired doors,
   windows or open interiors, and the view, sprites and minimap all continue across
-  the seam (the fixed goal floor is exempt)
+  the seam — every floor wraps, the top one included
 - Anomaly floors: occasionally a boundary grows 2–4 staircases side by side, a
   cluster of rooms connects through nothing but doors, or one long wall turns
   into a run of windows — placed uniformly at random, so the anomaly never
   reveals where in the house you are
 - Biscuit sprites with hunger system
+- No special rooms: every floor is an ordinary generated house floor and you start
+  in a top-floor bedroom; the garagara goal hides in a different bedroom each seed
+  and never shows on the minimap
 - Semi-transparent minimap overlay
 - Floor indicator HUD
 
@@ -80,7 +83,7 @@ Japanese-house textures (fusuma, shoji, window, doors) and tatami floor via
 termray (external crate)
   └── nobiscuit (this repo)
         ├── maze generation, player, HUD, minimap
-        ├── NobiscuitMap (custom is_solid for goals/stairs/windows/doors)
+        ├── NobiscuitMap (custom is_solid for stairs/windows/doors)
         └── NobiscuitTextures (fusuma, shoji, tatami, biscuit sprites)
 ```
 

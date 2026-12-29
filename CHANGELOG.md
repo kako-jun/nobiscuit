@@ -21,6 +21,25 @@ All notable changes to nobiscuit are documented in this file. The format is base
   are still always blocked); seed-42 biscuit totals shift by +1
   (spins=11) / -1 (spins=16) because kitchens never open through a
   window.
+- The goal is the garagara, not an exit (Issue #55, following the
+  original manga): there are no unique or special rooms — Nobita's
+  room included. The fixed top-floor "goal floor" template and the
+  GOAL tile are abolished; every floor is an ordinary generated
+  floor and wraps as a torus (the goal floor's #44 exemption is
+  gone), and every stair boundary is treated alike (the #45
+  "goal boundary always single" exception is gone). The player now
+  spawns in a bedroom on the top floor, where the garagara lottery
+  happens; when play begins the garagara vanishes from the start
+  room and stands in a secret goal room — a bedroom other than the
+  start room, chosen uniformly from the world rng (seed
+  reproducible, no position bias; fallback: a non-bedroom room,
+  then the start room itself). Reaching it clears the game — the
+  clear screen still shows elapsed time, biscuits eaten as score,
+  and the "no biscuit = Nobisuke" payoff — while returning to the
+  start room does nothing and no biscuit count gates the clear.
+  Biscuits remain hunger + score only. The minimap shows no goal
+  or home marker: sprites were never drawn on it, and the GOAL
+  tile's gold marker is gone with the tile.
 - Textures reproduced from the anime Nobi house interiors (#10):
   the procedural textures were refined per surface instead of
   switching to image files — at this renderer's half-block

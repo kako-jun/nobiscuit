@@ -161,7 +161,7 @@ pub fn render_clear_screen(
 
         let mins = elapsed_time as u32 / 60;
         let secs = elapsed_time as u32 % 60;
-        let time_text = format!("Survived  {mins}m {secs}s");
+        let time_text = format!("Time  {mins}m {secs}s");
         render_centered_text(fb, &time_text, score_color, score_y + 8);
 
         let floor_text = format!("Floors  {floors_visited}");

@@ -6,7 +6,6 @@ use crate::nobiscuit_map::NobiscuitMap;
 use crate::player::Player;
 use crate::tiles::{
     FloorKind, TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_EMPTY,
-    TILE_GOAL,
 };
 use rand::Rng;
 use rand::seq::SliceRandom;
@@ -96,23 +95,36 @@ const MINIMAP_HUNGER_COST: f64 = 0.03;
 pub const FADE_DURATION: f64 = 3.0;
 
 pub const SPRITE_BISCUIT: u8 = 1;
-pub const SPRITE_GOAL: u8 = 2;
+/// The garagara lottery machine (Issue #55): it stands in the start
+/// room only for the opening draw, then "moves" to a secret goal room
+/// chosen at world generation. Reaching it clears the game. It is a
+/// sprite, never a tile, and sprites are not drawn on the minimap —
+/// its location stays unknown to the player.
+pub const SPRITE_GARAGARA: u8 = 2;
 pub const SPRITE_DESK: u8 = 5;
 pub const SPRITE_TANSU: u8 = 6;
 pub const SPRITE_TV: u8 = 7;
 pub const SPRITE_FRIDGE: u8 = 8;
 
 /// A floor in the world: its map, its sprites, the per-cell floor
-/// materials implied by the room roles (Issue #38), and the staircases
-/// touching it (Issue #30).
+/// materials implied by the room roles (Issue #38), the rooms the
+/// generator laid out (kept so the start/goal room choice of
+/// Issue #55 stays inspectable), and the staircases touching it
+/// (Issue #30).
 pub struct Floor {
     pub map: NobiscuitMap,
     pub sprites: Vec<Sprite>,
     pub floor_kinds: Rc<Vec<FloorKind>>,
     pub shafts: Vec<ShaftOnFloor>,
-    /// True when this floor wraps around on both axes (Issue #44):
-    /// every generated floor except the goal floor, whose fixed
-    /// template sits in VOID and keeps hard edges.
+    /// Kept for tests and tooling (the start/goal room oracles of
+    /// Issue #55 read the roles back); the game loop itself only
+    /// needs the map and sprites.
+    #[allow(dead_code)]
+    pub rooms: Vec<maze::Room>,
+    /// True when this floor wraps around on both axes (Issue #44).
+    /// Every generated floor wraps (Issue #55: the goal floor's
+    /// exemption is gone with the template); only synthetic floors
+    /// built by tests opt out.
     pub torus: bool,
 }
 
@@ -120,6 +132,9 @@ pub struct Floor {
 pub struct World {
     pub floors: Vec<Floor>,
     pub current_floor: usize,
+    /// The spawn cell (x, y) on the top floor: the centre of the
+    /// start room (Issue #55).
+    pub spawn: (usize, usize),
 }
 
 impl World {
@@ -145,29 +160,68 @@ impl World {
         for _plan_attempt in 0..8 {
             let plan = WorldPlan::new(maze_w, maze_h, num_floors, rng);
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut floors = Vec::new();
+                // Generate every floor's layout first: the start room
+                // (a bedroom on the top floor) and the secret goal
+                // room (Issue #55) are chosen from the whole world's
+                // rooms, so item placement waits until all floors
+                // exist.
+                let mut layouts = Vec::new();
                 for i in 0..num_floors {
                     let (map, rooms, floor_kinds, shafts) =
                         maze::generate_floor_full(maze_w, maze_h, i, num_floors, &plan, rng);
-                    let mut sprites = place_floor_items(&map, i == 0, rng);
-                    place_furniture(&map, &rooms, &mut sprites, rng);
+                    layouts.push((map, rooms, floor_kinds, shafts));
+                }
+                let start_floor = num_floors - 1;
+                let start_idx = choose_start_room(&layouts[start_floor].1, rng);
+                let start_room = layouts[start_floor].1.get(start_idx).copied();
+                let spawn = start_room
+                    .map(|r| (r.x + r.w / 2, r.y + r.h / 2))
+                    .unwrap_or((1, 1));
+                let rooms_view: Vec<&[maze::Room]> =
+                    layouts.iter().map(|l| l.1.as_slice()).collect();
+                let goal = choose_goal_room(&rooms_view, (start_floor, start_idx), rng);
+                let mut floors = Vec::new();
+                for (i, (map, rooms, floor_kinds, shafts)) in layouts.into_iter().enumerate() {
+                    let spawn_here = if i == start_floor { Some(spawn) } else { None };
+                    let mut sprites = place_floor_items(&map, spawn_here, rng);
+                    if goal.0 == i {
+                        if let Some(goal_room) = rooms.get(goal.1) {
+                            place_garagara(&map, goal_room, spawn_here, &mut sprites);
+                        }
+                    }
+                    place_furniture(&map, &rooms, &mut sprites, spawn_here, rng);
                     floors.push(Floor {
                         map,
                         sprites,
                         floor_kinds: Rc::new(floor_kinds),
                         shafts,
-                        // The last floor is the goal template: it does
-                        // not wrap (Issue #44 exemption).
-                        torus: i + 1 < num_floors,
+                        rooms,
+                        // Every generated floor wraps (Issue #55:
+                        // the goal floor's #44 exemption is gone).
+                        torus: true,
                     });
                 }
-                floors
+                (floors, spawn)
             }));
             match built {
-                Ok(floors) => {
+                Ok((floors, spawn)) => {
+                    // The clear condition is reaching the garagara
+                    // sprite; place_garagara's two tiers make a miss
+                    // structurally impossible, and this pins it in
+                    // debug/test builds (Issue #55).
+                    debug_assert_eq!(
+                        floors
+                            .iter()
+                            .flat_map(|f| &f.sprites)
+                            .filter(|s| s.sprite_type == SPRITE_GARAGARA)
+                            .count(),
+                        1,
+                        "world must contain exactly one garagara"
+                    );
                     built_world = Some(World {
                         floors,
-                        current_floor: 0,
+                        current_floor: num_floors - 1,
+                        spawn,
                     });
                     break;
                 }
@@ -191,16 +245,12 @@ impl World {
         }
     }
 
-    /// Ordinary ground floors start at (1,1); a one-floor world starts on
-    /// the top landing of its goal floor's staircase instead.
+    /// The player starts in the start room — a bedroom on the top
+    /// floor, where the garagara draw happened (Issue #55) — at the
+    /// centre of that room. `current_floor` is initialised to the
+    /// top floor alongside it.
     pub fn start_position(&self) -> (f64, f64) {
-        if self.floors.len() == 1 {
-            if let Some(sof) = self.floors[0].shafts.first() {
-                let s = &sof.shaft;
-                return (s.top_col() as f64 + 0.5, s.y as f64 + 0.5);
-            }
-        }
-        (1.5, 1.5)
+        (self.spawn.0 as f64 + 0.5, self.spawn.1 as f64 + 0.5)
     }
 
     pub fn current_map(&self) -> &NobiscuitMap {
@@ -224,9 +274,8 @@ impl World {
     }
 
     /// Height map of the given floor (its staircases as slopes).
-    /// Only torus floors get wrapping dimensions (Issue #44): the goal
-    /// floor's height map keeps the old unwrapped behaviour, like its
-    /// textures and minimap.
+    /// Torus floors get wrapping dimensions (Issue #44); a synthetic
+    /// non-torus floor keeps the unwrapped behaviour.
     pub fn height_map(&self, floor: usize) -> NobiscuitHeightMap {
         let f = &self.floors[floor];
         let (w, h) = if f.torus {
@@ -238,7 +287,8 @@ impl World {
     }
 
     /// (width, height) of the current floor when it wraps around
-    /// (Issue #44), None on the goal floor. The main loop hands this to
+    /// (Issue #44) — every generated floor since Issue #55; None only
+    /// on synthetic non-torus floors. The main loop hands this to
     /// the player so free movement canonicalises across the seam.
     pub fn torus_dims(&self) -> Option<(i32, i32)> {
         let f = &self.floors[self.current_floor];
@@ -405,27 +455,147 @@ fn torus_cell_delta(a: i32, b: i32, n: i32) -> u32 {
     d.min(n - d).max(0) as u32
 }
 
-/// Place biscuits and the goal sprite on a floor
-fn place_floor_items(map: &dyn TileMap, is_ground_floor: bool, rng: &mut impl Rng) -> Vec<Sprite> {
+/// Choose the start room on the top floor (Issue #55): uniformly at
+/// random among the floor's bedroom-role rooms — Nobita's room is an
+/// ordinary bedroom, not a unique template, so any bedroom can host
+/// the garagara draw. Falls back to any room when the floor has no
+/// bedroom left (degenerate tiny floors), and to index 0 when the
+/// floor has no rooms at all. Returns the room index.
+pub fn choose_start_room(rooms: &[maze::Room], rng: &mut impl Rng) -> usize {
+    let bedrooms: Vec<usize> = rooms
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.role == RoomRole::Bedroom)
+        .map(|(i, _)| i)
+        .collect();
+    if !bedrooms.is_empty() {
+        return bedrooms[rng.gen_range(0..bedrooms.len())];
+    }
+    if rooms.is_empty() {
+        0
+    } else {
+        rng.gen_range(0..rooms.len())
+    }
+}
+
+/// Choose the secret goal room (Issue #55): the room the garagara
+/// "moved" to after the draw. Uniformly at random — from the world
+/// rng, so a seed reproduces it — among the bedroom-role rooms of
+/// every floor other than the start room. The candidate list is
+/// built in floor/room order and picked by index, so the choice
+/// carries no position-revealing bias: a bedroom is as likely to be
+/// the goal wherever in the house it sits.
+///
+/// Fallback order for tiny worlds with no other bedroom (documented
+/// in docs/specification.md): first any non-bedroom room other than
+/// the start room, then — when the start room is the only room in
+/// the world — the start room itself. Returns (floor, room index).
+pub fn choose_goal_room(
+    rooms_per_floor: &[&[maze::Room]],
+    start: (usize, usize),
+    rng: &mut impl Rng,
+) -> (usize, usize) {
+    let mut bedrooms: Vec<(usize, usize)> = Vec::new();
+    let mut others: Vec<(usize, usize)> = Vec::new();
+    for (f, rooms) in rooms_per_floor.iter().enumerate() {
+        for (i, r) in rooms.iter().enumerate() {
+            if (f, i) == start {
+                continue;
+            }
+            if r.role == RoomRole::Bedroom {
+                bedrooms.push((f, i));
+            } else {
+                others.push((f, i));
+            }
+        }
+    }
+    if !bedrooms.is_empty() {
+        return bedrooms[rng.gen_range(0..bedrooms.len())];
+    }
+    if !others.is_empty() {
+        return others[rng.gen_range(0..others.len())];
+    }
+    start
+}
+
+/// Place the garagara in the goal room (Issue #55), the way role
+/// furniture is placed: a free corner/edge cell of the room, never on
+/// top of a biscuit and never on the spawn cell (the degenerate
+/// fallback can make the goal room the start room itself).
+fn place_garagara(
+    map: &NobiscuitMap,
+    room: &maze::Room,
+    avoid: Option<(usize, usize)>,
+    sprites: &mut Vec<Sprite>,
+) {
+    let mut cells: Vec<(usize, usize)> = Vec::new();
+    for y in room.y..room.y + room.h {
+        for x in room.x..room.x + room.w {
+            cells.push((x, y));
+        }
+    }
+    cells.sort_by_key(|&(x, y)| {
+        let corner = (x == room.x || x == room.x + room.w - 1) as usize
+            + (y == room.y || y == room.y + room.h - 1) as usize;
+        std::cmp::Reverse(corner)
+    });
+    let occupied = |sprites: &[Sprite], x: usize, y: usize| {
+        sprites
+            .iter()
+            .any(|s| s.x == x as f64 + 0.5 && s.y == y as f64 + 0.5)
+    };
+    if let Some(&(x, y)) = cells.iter().find(|&&(x, y)| {
+        avoid != Some((x, y))
+            && map.get(x as i32, y as i32) == Some(TILE_EMPTY)
+            && !occupied(sprites, x, y)
+    }) {
+        sprites.push(Sprite {
+            x: x as f64 + 0.5,
+            y: y as f64 + 0.5,
+            sprite_type: SPRITE_GARAGARA,
+        });
+        return;
+    }
+    // The clear condition depends on this sprite existing, so a
+    // placement miss must never pass silently: if every free cell of
+    // the goal room already drew a biscuit (biscuits are placed
+    // first), evict one biscuit and put the garagara in its cell.
+    // Room interiors are all TILE_EMPTY at this point (furniture is
+    // placed later), so one of the two tiers always succeeds;
+    // World::new debug-asserts the result.
+    if let Some(&(x, y)) = cells.iter().find(|&&(x, y)| {
+        avoid != Some((x, y))
+            && map.get(x as i32, y as i32) == Some(TILE_EMPTY)
+            && sprites.iter().any(|s| {
+                s.sprite_type == SPRITE_BISCUIT && s.x == x as f64 + 0.5 && s.y == y as f64 + 0.5
+            })
+    }) {
+        sprites.retain(|s| !(s.x == x as f64 + 0.5 && s.y == y as f64 + 0.5));
+        sprites.push(Sprite {
+            x: x as f64 + 0.5,
+            y: y as f64 + 0.5,
+            sprite_type: SPRITE_GARAGARA,
+        });
+    }
+}
+
+/// Place biscuits on a floor. `spawn` is the player's spawn cell
+/// when this is the start floor (Issue #55): no biscuit lands on it.
+fn place_floor_items(
+    map: &dyn TileMap,
+    spawn: Option<(usize, usize)>,
+    rng: &mut impl Rng,
+) -> Vec<Sprite> {
     let mut sprites = Vec::new();
     let mut empties: Vec<(usize, usize)> = Vec::new();
-    let mut goal_pos = None;
-
-    let start_pos: Option<(usize, usize)> = if is_ground_floor { Some((1, 1)) } else { None };
 
     for y in 0..map.height() {
         for x in 0..map.width() {
             let tile = map.get(x as i32, y as i32).unwrap_or(1);
-            match tile {
-                TILE_EMPTY if start_pos.is_none_or(|(sx, sy)| !(x == sx && y == sy)) => {
-                    empties.push((x, y));
-                }
-                TILE_GOAL => {
-                    goal_pos = Some((x, y));
-                }
-                // Staircase cells get no arrow sprites (Issue #30): the
-                // staircase is real geometry now, not a marker.
-                _ => {}
+            // Staircase cells get no sprites (Issue #30): the
+            // staircase is real geometry now, not a marker.
+            if tile == TILE_EMPTY && spawn != Some((x, y)) {
+                empties.push((x, y));
             }
         }
     }
@@ -446,26 +616,19 @@ fn place_floor_items(map: &dyn TileMap, is_ground_floor: bool, rng: &mut impl Rn
         });
     }
 
-    // Goal sprite
-    if let Some((gx, gy)) = goal_pos {
-        sprites.push(Sprite {
-            x: gx as f64 + 0.5,
-            y: gy as f64 + 0.5,
-            sprite_type: SPRITE_GOAL,
-        });
-    }
-
     sprites
 }
 
 /// Dress rooms according to their role (Issue #38): a television and a
 /// desk in the living room, a desk or a tansu chest in bedrooms, a fridge
 /// in the kitchen. Furniture is a sprite on a free corner/edge cell of the
-/// room; it never replaces a biscuit, a stair or the spawn cell.
+/// room; it never replaces a biscuit, the garagara, a stair or — on the
+/// start floor — the spawn cell (`avoid`).
 fn place_furniture(
     map: &NobiscuitMap,
     rooms: &[maze::Room],
     sprites: &mut Vec<Sprite>,
+    avoid: Option<(usize, usize)>,
     rng: &mut impl Rng,
 ) {
     let occupied = |sprites: &[Sprite], x: usize, y: usize| {
@@ -519,7 +682,7 @@ fn place_furniture(
                 break;
             }
             if let Some(&(x, y)) = cells.iter().find(|&&(x, y)| {
-                (x, y) != (1, 1)
+                avoid != Some((x, y))
                     && map.get(x as i32, y as i32) == Some(TILE_EMPTY)
                     && !occupied(sprites, x, y)
             }) {
@@ -548,7 +711,10 @@ pub struct GameState {
     pub hunger_drain: f64, // per second
     pub biscuits_eaten: u32,
     pub is_alive: bool,
-    pub escaped: bool,
+    /// Set when the player reaches the garagara in its secret room
+    /// (Issue #55) — the clear condition. (Named `escaped` before
+    /// Issue #55, when stepping on the GOAL tile was the escape.)
+    pub cleared: bool,
     pub message: Option<(String, f64)>, // (text, remaining seconds)
     /// Doors that are currently open, keyed by (floor, x, y) so a door's
     /// state belongs to its own floor (Issue #30: the old (x, y) key let
@@ -580,7 +746,7 @@ impl GameState {
             hunger_drain: 0.02, // ~50 seconds to starve
             biscuits_eaten: 0,
             is_alive: true,
-            escaped: false,
+            cleared: false,
             message: None,
             open_doors: HashMap::new(),
             minimap_timer: 0.0,
@@ -658,9 +824,10 @@ impl GameState {
         }
     }
 
-    /// Update hunger, check biscuit pickup, check goal, update doors
+    /// Update hunger, check biscuit pickup, check the garagara,
+    /// update doors
     pub fn update(&mut self, world: &mut World, player_x: f64, player_y: f64, dt: f64) {
-        if !self.is_alive || self.escaped {
+        if !self.is_alive || self.cleared {
             return;
         }
 
@@ -691,7 +858,7 @@ impl GameState {
         // On a torus floor (Issue #44) the player position is
         // canonicalised and neighbour/distance checks wrap, so doors
         // open across the seam and biscuits just across it are in
-        // reach. On the goal floor everything behaves as before.
+        // reach.
         let torus = world.torus_dims();
         let (player_x, player_y) = match torus {
             Some((mw, mh)) => (
@@ -798,8 +965,12 @@ impl GameState {
                     self.minimap_reveal_all = true;
                     self.show_minimap = true;
                 }
-            } else if dist < pickup_dist && s.sprite_type == SPRITE_GOAL {
-                self.escaped = true;
+            } else if dist < pickup_dist && s.sprite_type == SPRITE_GARAGARA {
+                // Found the garagara in its secret room (Issue #55):
+                // clear. The start room holds no garagara once play
+                // begins, so returning there does nothing — only this
+                // sprite ends the game, with no biscuit-count gate.
+                self.cleared = true;
                 self.ending_phase = EndingPhase::FadeOut(FADE_DURATION);
                 self.message = None;
                 return;
@@ -815,5 +986,96 @@ impl GameState {
                 self.message = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    fn room(role: RoomRole) -> maze::Room {
+        maze::Room {
+            x: 1,
+            y: 1,
+            w: 3,
+            h: 3,
+            role,
+        }
+    }
+
+    /// Issue #55: the start room is a bedroom whenever the top floor
+    /// has one; the choice varies with the rng (no fixed room).
+    #[test]
+    fn start_room_is_a_bedroom_when_one_exists() {
+        let rooms = vec![
+            room(RoomRole::Genkan),
+            room(RoomRole::Bedroom),
+            room(RoomRole::Living),
+            room(RoomRole::Bedroom),
+        ];
+        let mut seen = HashSet::new();
+        for seed in 0..40u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let idx = choose_start_room(&rooms, &mut rng);
+            assert_eq!(rooms[idx].role, RoomRole::Bedroom, "seed={seed}");
+            seen.insert(idx);
+        }
+        assert!(seen.len() >= 2, "start room never varied: {seen:?}");
+        // No bedroom at all: fall back to some room rather than fail.
+        let rooms = vec![room(RoomRole::Genkan), room(RoomRole::Living)];
+        let mut rng = StdRng::seed_from_u64(0);
+        assert!(choose_start_room(&rooms, &mut rng) < rooms.len());
+    }
+
+    /// Issue #55: the goal room is a bedroom other than the start
+    /// room whenever one exists, on any floor.
+    #[test]
+    fn goal_room_is_another_bedroom_when_one_exists() {
+        let floor0 = vec![
+            room(RoomRole::Bedroom),
+            room(RoomRole::Bedroom),
+            room(RoomRole::Kitchen),
+        ];
+        let floor1 = vec![room(RoomRole::Living), room(RoomRole::Bedroom)];
+        let view: Vec<&[maze::Room]> = vec![&floor0, &floor1];
+        let mut seen = HashSet::new();
+        for seed in 0..40u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let goal = choose_goal_room(&view, (0, 0), &mut rng);
+            assert_ne!(goal, (0, 0), "goal is the start room seed={seed}");
+            assert_eq!(
+                view[goal.0][goal.1].role,
+                RoomRole::Bedroom,
+                "goal not a bedroom seed={seed}"
+            );
+            seen.insert(goal);
+        }
+        assert!(seen.len() >= 2, "goal room never varied: {seen:?}");
+    }
+
+    /// Issue #55 fallback order: no other bedroom -> a non-bedroom
+    /// room; no other room at all -> the start room itself.
+    #[test]
+    fn goal_room_fallback_order() {
+        // The only bedroom is the start room; other rooms exist.
+        let floor0 = vec![
+            room(RoomRole::Bedroom),
+            room(RoomRole::Kitchen),
+            room(RoomRole::Toilet),
+        ];
+        let view: Vec<&[maze::Room]> = vec![&floor0];
+        for seed in 0..20u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let goal = choose_goal_room(&view, (0, 0), &mut rng);
+            assert_ne!(goal, (0, 0), "seed={seed}");
+            assert_ne!(view[goal.0][goal.1].role, RoomRole::Bedroom, "seed={seed}");
+        }
+        // Degenerate: the start room is the only room in the world.
+        let floor0 = vec![room(RoomRole::Bedroom)];
+        let view: Vec<&[maze::Room]> = vec![&floor0];
+        let mut rng = StdRng::seed_from_u64(0);
+        assert_eq!(choose_goal_room(&view, (0, 0), &mut rng), (0, 0));
     }
 }
