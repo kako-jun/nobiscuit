@@ -27,9 +27,12 @@ All notable changes to nobiscuit are documented in this file. The format is base
   in a consecutive cluster (10% roll); the start and goal rooms are
   forced to the identical set, so the ONLY distinction of the real
   goal room remains the garagara, and fakes never hold one (a
-  furniture-signature test pins start = goal = fake). Chain
-  selection now uses a mixed (splitmix64) geometry hash: the raw
-  hash minimum leaned measurably against one ninth of the floor.
+  furniture-signature test pins start = goal = fake). The new
+  passes (role runs, nobita clusters, the corridor roll) select
+  chains by a mixed (splitmix64) geometry hash — the raw hash
+  minimum leaned measurably against one ninth of the floor —
+  while the #54 kitchen pass keeps the raw key, so its pinned
+  seeds stay bit-identical.
   Adapted oracles, each with its reason: the living room is no
   longer unique (role counts assert >= 1); out-of-block baths and
   toilets are legitimate only as members of a same-role run (the

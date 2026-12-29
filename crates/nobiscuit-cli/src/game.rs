@@ -1228,8 +1228,9 @@ mod tests {
             // A generator-flagged room can be CHOSEN as the goal
             // room — then it is the real one, garagara and all — so
             // the goal room itself is excluded here (it was asserted
-            // above); fakes are the flagged rooms that are neither
-            // the start room nor the goal room.
+            // above). A flagged START room is not excluded: it is
+            // asserted too (same forced signature, and it never
+            // holds the garagara), which only strengthens the check.
             for (f, floor) in world.floors.iter().enumerate() {
                 for room in &floor.rooms {
                     let is_goal_room = f == goal_floor

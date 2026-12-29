@@ -3711,6 +3711,10 @@ mod tests {
     #[test]
     fn corridor_runs_are_long_and_occasional() {
         let full_band = |c: &Room, w: usize| c.x == 1 && c.x + c.w == w - 1;
+        // A full-band span has an independent geometric identity: it
+        // covers every interior column, so its length is exactly
+        // width - 2 — asserted directly instead of re-checking the
+        // generator's own length gate against its own constant.
         let mut rng = StdRng::seed_from_u64(35);
         let (_, _, _, corridors, _, _) = generate_maze_full_annotated(31, 25, &mut rng);
         assert!(
@@ -3718,6 +3722,7 @@ mod tests {
             "seed 35 main corridor is not a full-band run: {:?}",
             corridors[0]
         );
+        assert_eq!(corridors[0].w, 31 - 2);
         assert!(corridors[0].w >= CORRIDOR_LONG_MIN_CELLS);
 
         let mut hits = 0usize;
@@ -3726,7 +3731,7 @@ mod tests {
             let mut rng = StdRng::seed_from_u64(seed);
             let (_, _, _, corridors, _, _) = generate_maze_full_annotated(31, 25, &mut rng);
             if full_band(&corridors[0], 31) {
-                assert!(corridors[0].w >= CORRIDOR_LONG_MIN_CELLS);
+                assert_eq!(corridors[0].w, 31 - 2);
                 hits += 1;
             }
         }
@@ -3736,10 +3741,28 @@ mod tests {
             "layout corridor run share {share:.2}"
         );
 
-        // Planned path (the game's floors): seed 2, floor 2.
+        // Planned path (the game's floors): the pinned generation
+        // runs on its own fresh stream (seed 2, floors in order), so
+        // it does not depend on the sweep below leaving the rng in
+        // any particular state.
         let mut rng = StdRng::seed_from_u64(2);
         let plan = WorldPlan::new(31, 25, 3, &mut rng);
         let mut planned_hit = false;
+        for floor in 0..3 {
+            let (_, _, _, corridors, _, _) = generate_planned_floor_annotated(
+                31,
+                25,
+                &plan.bands,
+                &plan.shafts_for_floor(floor),
+                &mut rng,
+            );
+            if floor == 2 {
+                planned_hit = full_band(&corridors[0], 31);
+                assert_eq!(corridors[0].w, 31 - 2);
+            }
+        }
+        assert!(planned_hit, "planned seed 2 floor 2 corridor is not a run");
+
         let (mut floors, mut planned_hits) = (0usize, 0usize);
         for seed in 0..200u64 {
             let mut rng = StdRng::seed_from_u64(seed);
@@ -3763,19 +3786,6 @@ mod tests {
             (0.06..=0.17).contains(&share),
             "planned corridor run share {share:.2}"
         );
-        for floor in 0..3 {
-            let (_, _, _, corridors, _, _) = generate_planned_floor_annotated(
-                31,
-                25,
-                &plan.bands,
-                &plan.shafts_for_floor(floor),
-                &mut rng,
-            );
-            if floor == 2 {
-                planned_hit = full_band(&corridors[0], 31);
-            }
-        }
-        assert!(planned_hit, "planned seed 2 floor 2 corridor is not a run");
     }
 
     /// Issue #58: fake Nobita's rooms exist on a minority of floors,
@@ -3828,6 +3838,36 @@ mod tests {
             "fake-Nobita cluster share {:.2}",
             f(clustered)
         );
+    }
+
+    /// Issue #58 position independence (Issue #45 principle): fake
+    /// Nobita rooms — cluster and solo alike — spread over the
+    /// whole floor; no ninth of the floor is starved or dominant.
+    /// Measured over seeds 0..40 at 121x91: 147 fakes, zone shares
+    /// 6%..16%.
+    #[test]
+    fn nobita_positions_spread_over_the_floor() {
+        let (w, h) = (121usize, 91usize);
+        let mut zones = [0usize; 9];
+        let mut total = 0usize;
+        for seed in 0..40u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, rooms, _, _, _, _) = generate_maze_full_annotated(w, h, &mut rng);
+            for r in &rooms {
+                if r.nobita {
+                    zones[((r.y + r.h / 2) * 3 / h) * 3 + (r.x + r.w / 2) * 3 / w] += 1;
+                    total += 1;
+                }
+            }
+        }
+        assert!(total >= 100, "too few fakes sampled: {total}");
+        for (zone, &count) in zones.iter().enumerate() {
+            let share = count as f64 / total as f64;
+            assert!(
+                (0.03..=0.25).contains(&share),
+                "zone {zone} holds {share:.2} of fakes (zones: {zones:?})"
+            );
+        }
     }
 
     /// Door type is a function of the role pair, symmetric by construction.
@@ -4638,7 +4678,11 @@ mod tests {
                 // cluster of at least two rooms of its own role (the
                 // converted chain, possibly grown by touching a block
                 // room of the same role). A lone scattered bath or
-                // toilet is still a failure.
+                // toilet is still a failure — which also makes this
+                // oracle assert that the no-triple fallback in
+                // `assign_roles` (whose scattered bath/toilet would
+                // be out-of-block singletons) stays unreachable at
+                // the tested sizes.
                 let adj = room_adjacency(&rooms);
                 let run_cluster = |start: usize| -> usize {
                     let role = rooms[start].role;
