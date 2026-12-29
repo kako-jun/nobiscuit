@@ -205,6 +205,19 @@ impl World {
             }));
             match built {
                 Ok((floors, spawn)) => {
+                    // The clear condition is reaching the garagara
+                    // sprite; place_garagara's two tiers make a miss
+                    // structurally impossible, and this pins it in
+                    // debug/test builds (Issue #55).
+                    debug_assert_eq!(
+                        floors
+                            .iter()
+                            .flat_map(|f| &f.sprites)
+                            .filter(|s| s.sprite_type == SPRITE_GARAGARA)
+                            .count(),
+                        1,
+                        "world must contain exactly one garagara"
+                    );
                     built_world = Some(World {
                         floors,
                         current_floor: num_floors - 1,
@@ -536,6 +549,28 @@ fn place_garagara(
             && map.get(x as i32, y as i32) == Some(TILE_EMPTY)
             && !occupied(sprites, x, y)
     }) {
+        sprites.push(Sprite {
+            x: x as f64 + 0.5,
+            y: y as f64 + 0.5,
+            sprite_type: SPRITE_GARAGARA,
+        });
+        return;
+    }
+    // The clear condition depends on this sprite existing, so a
+    // placement miss must never pass silently: if every free cell of
+    // the goal room already drew a biscuit (biscuits are placed
+    // first), evict one biscuit and put the garagara in its cell.
+    // Room interiors are all TILE_EMPTY at this point (furniture is
+    // placed later), so one of the two tiers always succeeds;
+    // World::new debug-asserts the result.
+    if let Some(&(x, y)) = cells.iter().find(|&&(x, y)| {
+        avoid != Some((x, y))
+            && map.get(x as i32, y as i32) == Some(TILE_EMPTY)
+            && sprites.iter().any(|s| {
+                s.sprite_type == SPRITE_BISCUIT && s.x == x as f64 + 0.5 && s.y == y as f64 + 0.5
+            })
+    }) {
+        sprites.retain(|s| !(s.x == x as f64 + 0.5 && s.y == y as f64 + 0.5));
         sprites.push(Sprite {
             x: x as f64 + 0.5,
             y: y as f64 + 0.5,

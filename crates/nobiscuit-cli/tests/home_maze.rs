@@ -2159,6 +2159,77 @@ fn garagara_sits_in_a_secret_bedroom() {
                     "garagara room not a bedroom seed={seed} spins={spins}"
                 );
             }
+
+            // The garagara cell is reachable from the spawn: flood
+            // each floor with wrap-aware labels (openings count as
+            // passable, as in `labels`), then walk the (floor,
+            // label) graph linked by the stair shafts.
+            let floor_labels: Vec<Vec<usize>> = world
+                .floors
+                .iter()
+                .map(|floor| {
+                    let m = &floor.map;
+                    let (w, h) = (m.width(), m.height());
+                    let pass = |x: usize, y: usize| {
+                        let t = m.get(x as i32, y as i32).unwrap();
+                        t == TILE_EMPTY
+                            || t == TILE_STAIRS_UP
+                            || t == TILE_STAIRS_DOWN
+                            || opening(t)
+                    };
+                    let mut lab = vec![usize::MAX; w * h];
+                    let mut id = 0usize;
+                    for y in 0..h {
+                        for x in 0..w {
+                            if lab[y * w + x] != usize::MAX || !pass(x, y) {
+                                continue;
+                            }
+                            lab[y * w + x] = id;
+                            let mut q = VecDeque::from([(x, y)]);
+                            while let Some((cx, cy)) = q.pop_front() {
+                                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                                    let nx = (cx as i32 + dx).rem_euclid(w as i32) as usize;
+                                    let ny = (cy as i32 + dy).rem_euclid(h as i32) as usize;
+                                    if lab[ny * w + nx] == usize::MAX && pass(nx, ny) {
+                                        lab[ny * w + nx] = id;
+                                        q.push_back((nx, ny));
+                                    }
+                                }
+                            }
+                            id += 1;
+                        }
+                    }
+                    lab
+                })
+                .collect();
+            let label_at =
+                |f: usize, x: usize, y: usize| floor_labels[f][y * world.floors[f].map.width() + x];
+            let mut visited: HashSet<(usize, usize)> = HashSet::new();
+            let mut q = VecDeque::from([(top, label_at(top, sx, sy))]);
+            visited.insert((top, label_at(top, sx, sy)));
+            while let Some((f, lab)) = q.pop_front() {
+                for sof in &world.floors[f].shafts {
+                    let (sx2, sy2) = (sof.shaft.x, sof.shaft.y);
+                    if label_at(f, sx2, sy2) != lab {
+                        continue;
+                    }
+                    let other = match sof.end {
+                        maze::StairEnd::Lower => f + 1,
+                        maze::StairEnd::Upper => f.wrapping_sub(1),
+                    };
+                    if other >= world.floors.len() {
+                        continue;
+                    }
+                    let node = (other, label_at(other, sx2, sy2));
+                    if visited.insert(node) {
+                        q.push_back(node);
+                    }
+                }
+            }
+            assert!(
+                visited.contains(&(gf, label_at(gf, gx, gy))),
+                "garagara unreachable from spawn seed={seed} spins={spins}"
+            );
         }
     }
 }
