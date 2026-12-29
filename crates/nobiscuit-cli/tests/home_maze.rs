@@ -2522,3 +2522,104 @@ fn comic_floor_dots_all_survive_the_tone_pass() {
         assert_eq!(fb.get_pixel(14, y), comic::PAPER, "dot at row {y}");
     }
 }
+
+/// Issue #62: the fill keeps its width after the ink pass at any hunger.
+#[test]
+fn comic_hunger_fill_survives_the_tone_pass() {
+    for (hunger, filled) in [(1.0, 20), (0.5, 10), (0.3, 6), (0.1, 2), (0.0, 0)] {
+        let mut fb = Framebuffer::new(80, 48);
+        fb.clear(Color::rgb(230, 225, 210));
+        ui::render_hunger_bar(&mut fb, hunger, true);
+        comic::apply(&mut fb);
+        // Interior of the bar at (4, 4) 20x4, inside its 1 px border.
+        for y in [5, 6] {
+            for x in 1..19 {
+                let want = if x < filled { comic::PAPER } else { comic::INK };
+                assert_eq!(fb.get_pixel(4 + x, y), want, "hunger {hunger} ({x},{y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn comic_result_screens_keep_their_text_through_the_tone_pass() {
+    let screens: [fn(&mut Framebuffer); 2] = [
+        |fb| ui::render_game_over_screen(fb, 7.0, true),
+        |fb| ui::render_clear_screen(fb, 7.0, 3, 75.0, 2, true),
+    ];
+    for draw in screens {
+        let mut fb = Framebuffer::new(160, 100);
+        draw(&mut fb);
+        let before: Vec<Color> = (0..100)
+            .flat_map(|y| (0..160).map(move |x| (x, y)))
+            .map(|(x, y)| fb.get_pixel(x, y))
+            .collect();
+        assert!(before.contains(&comic::PAPER));
+        assert!(before.iter().all(|&c| c == comic::INK || c == comic::PAPER));
+        comic::apply(&mut fb);
+        for (i, &c) in before.iter().enumerate() {
+            assert_eq!(fb.get_pixel(i % 160, i / 160), c, "pixel {i}");
+        }
+    }
+}
+
+/// A 15x13 open floor with one fusuma, drawn as a comic minimap.
+fn comic_minimap(w: usize, h: usize, visited: &[Vec<bool>], reveal: bool) -> Framebuffer {
+    let mut m = NobiscuitMap::new(15, 13);
+    for y in 0..13 {
+        for x in 0..15 {
+            m.set(x, y, TILE_EMPTY);
+        }
+    }
+    m.set(1, 1, TILE_DOOR_FUSUMA);
+    let mut fb = Framebuffer::new(w, h);
+    fb.clear(Color::rgb(100, 100, 100));
+    minimap::render_minimap(&mut fb, &m, 7.5, 6.5, 0.0, visited, reveal, true, true);
+    fb
+}
+
+#[test]
+fn comic_minimap_uses_3px_cells_only_within_half_the_screen() {
+    let grey = Color::rgb(100, 100, 100);
+    // 45x39 px is at most half of 90x78: 3 px cells, flush right.
+    let big = comic_minimap(90, 78, &[], true);
+    let (ox, oy) = (90 - 45, (78 - 39) / 2);
+    for (px, want) in [(0, comic::INK), (1, comic::PAPER), (2, comic::INK)] {
+        assert_eq!(big.get_pixel(ox + 3 + px, oy + 3), want, "3 px fusuma");
+    }
+    // One pixel narrower and it falls back to 2 px cells (30x26).
+    let small = comic_minimap(89, 78, &[], true);
+    let (ox, oy) = (89 - 30, (78 - 26) / 2);
+    assert_eq!(small.get_pixel(ox + 2, oy + 2), comic::INK);
+    assert_eq!(small.get_pixel(ox + 3, oy + 2), comic::PAPER);
+    assert_eq!(small.get_pixel(ox - 3, oy + 2), grey);
+}
+
+#[test]
+fn comic_minimap_has_a_checkered_fog_rim_and_a_ringed_player() {
+    let mut visited = vec![vec![false; 15]; 13];
+    for row in &mut visited[5..8] {
+        row[6..9].fill(true);
+    }
+    let fb = comic_minimap(90, 78, &visited, false);
+    let (ox, oy) = (90 - 45, (78 - 39) / 2);
+    let (left, top) = (ox + 6 * 3, oy + 5 * 3);
+    for (dx, dy) in [(1, 0), (2, 0), (1, 1), (2, 3)] {
+        let (x, y) = (left - dx, top + dy);
+        let want = if (x + y) % 2 == 0 {
+            comic::INK
+        } else {
+            comic::PAPER
+        };
+        assert_eq!(fb.get_pixel(x, y), want, "rim ({x},{y})");
+    }
+    assert_eq!(fb.get_pixel(left - 3, top), Color::rgb(100, 100, 100));
+    // Player at cell (7.5, 6.5): paper centre, ink ring, paper ring, and
+    // an ink heading line pointing east.
+    let (px, py) = (ox + 22, oy + 19);
+    assert_eq!(fb.get_pixel(px, py), comic::PAPER);
+    assert_eq!(fb.get_pixel(px - 1, py), comic::INK);
+    assert_eq!(fb.get_pixel(px, py - 1), comic::INK);
+    assert_eq!(fb.get_pixel(px - 2, py), comic::PAPER);
+    assert_eq!(fb.get_pixel(px + 5, py), comic::INK);
+}

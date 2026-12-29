@@ -41,14 +41,12 @@ pub fn render_hunger_bar(fb: &mut Framebuffer, hunger: f64, comic: bool) {
         }
     }
 
-    // Fill (green → yellow → red in color mode; solid white → diagonal tone in comic mode)
+    // Fill (green → yellow → red in color mode). Comic mode keeps it solid
+    // white at every level: a darker fill next to the white border would be
+    // inked away, and the `!` already carries the low-hunger warning.
     let fill_width = (hunger.clamp(0.0, 1.0) * BAR_WIDTH as f64) as usize;
     let fill_color = if comic {
-        if hunger > 0.3 {
-            Color::rgb(240, 240, 240) // solid paper
-        } else {
-            Color::rgb(95, 95, 95) // diagonal hatching warning
-        }
+        Color::rgb(255, 255, 255)
     } else if hunger > 0.6 {
         Color::rgb(80, 200, 80) // green
     } else if hunger > 0.3 {
@@ -154,12 +152,9 @@ pub fn render_floor_indicator(
     for f in 0..total_floors {
         let dot_y = y0 + (total_floors - 1 - f) * 3;
         let is_current = f + 1 == current_floor;
+        // Comic mode marks the current floor by width only.
         let (dot_color, dot_w) = if comic {
-            if is_current {
-                (Color::rgb(255, 255, 255), 3)
-            } else {
-                (Color::rgb(255, 255, 255), 1)
-            }
+            (Color::rgb(255, 255, 255), if is_current { 3 } else { 1 })
         } else if is_current {
             (Color::rgb(255, 200, 50), 2)
         } else {

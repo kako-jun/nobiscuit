@@ -17,7 +17,7 @@ crates/
         ├── minimap.rs       # Semi-transparent 2D map overlay
         ├── game.rs          # Game state, World (multi-floor), hunger, pickups, position-driven floor moves
         ├── heights.rs       # NobiscuitHeightMap: staircase slopes for termray's HeightMap
-        ├── ui.rs            # HUD (hunger bar, mode indicator, floor indicator, bitmap font messages)
+        ├── ui.rs            # HUD (hunger bar, floor indicator, bitmap font messages)
         ├── comic.rs         # Monochrome manga screentone framebuffer post-processor (#46)
         ├── windows.rs       # Open window frames with per-pixel depth compositing
         ├── tiles.rs         # Nobiscuit tile IDs (3..=12 — termray reserves 0..=2)

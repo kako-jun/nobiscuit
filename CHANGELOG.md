@@ -122,13 +122,14 @@ All notable changes to nobiscuit are documented in this file. The format is base
 ### Added
 - Comic render mode (#46, #62, drawing techniques from #49): `T`
   toggles between colour and black & white manga rendering. The
-  finished frame goes through `comic.rs`: six screentone bands, 1px
+  finished frame goes through `comic.rs`: seven screentone bands, 1px
   ink lines on the darker side of luminance and colour edges, and a
   lift for vivid pickups so biscuits read as bright inked objects.
   Text, HUD plates and markers are drawn in solid black and white so
   the tone never breaks them up; low hunger adds a `!` beside the
   bar; the minimap is opaque, with a distinct glyph per tile kind
-  (3x3 px when the whole map fits, 2x2 otherwise), a checkered rim
+  (3x3 px when the whole map then takes at most half the screen each way,
+  2x2 otherwise), a checkered rim
   around the explored area and a ringed player marker. Colour mode
   is unaffected.
 - Room blocks (#47): role sets are placed as spatial blocks —

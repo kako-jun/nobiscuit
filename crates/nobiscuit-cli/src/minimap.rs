@@ -7,8 +7,9 @@ use crate::tiles::{
 
 const MINIMAP_SCALE: usize = 2;
 const MINIMAP_ALPHA: f64 = 0.4;
-/// Comic mode uses 3x3 px per cell when the whole map fits, so each
-/// tile kind gets its own glyph; larger maps fall back to 2x2.
+/// Comic mode uses 3x3 px per cell when the whole map then takes at most
+/// half the screen in each direction, so it never buries the view; larger
+/// maps fall back to 2x2.
 const COMIC_GLYPH_SCALE: usize = 3;
 /// Width of the checkered "not explored yet" rim around the comic map.
 const COMIC_FOG_RIM: usize = 2;
@@ -34,18 +35,21 @@ pub fn comic_glyph(tile: TileType) -> [u8; 3] {
 }
 
 /// 2x2 fallback glyph: rows top to bottom, bit 1 = left, bit 0 = right.
+/// The four doors each get a different shape (bar, corner, dot, diagonal).
+/// Stairs cover several cells, so they differ by density over that area:
+/// a light dot grid going up, a dark one going down.
 pub fn comic_glyph_small(tile: TileType) -> [u8; 2] {
     match tile {
         TILE_WALL => [0b11, 0b11],
-        TILE_DOOR_FUSUMA => [0b10, 0b10],
-        TILE_DOOR_KITCHEN => [0b11, 0b10],
-        TILE_DOOR_TOILET => [0b10, 0b00],
-        TILE_DOOR_GENKAN => [0b01, 0b10],
-        TILE_SHOJI => [0b11, 0b00],
-        TILE_WINDOW => [0b00, 0b11],
-        TILE_WINDOW_PASS => [0b10, 0b01],
-        TILE_STAIRS_UP => [0b01, 0b11],
-        TILE_STAIRS_DOWN => [0b11, 0b01],
+        TILE_DOOR_FUSUMA => [0b10, 0b10],  // upright bar
+        TILE_DOOR_KITCHEN => [0b11, 0b10], // corner (three pixels)
+        TILE_DOOR_TOILET => [0b10, 0b00],  // dot
+        TILE_DOOR_GENKAN => [0b10, 0b01],  // diagonal
+        TILE_SHOJI => [0b11, 0b00],        // bar along the top
+        TILE_WINDOW => [0b00, 0b11],       // bar along the bottom
+        TILE_WINDOW_PASS => [0b00, 0b01],  // low dot
+        TILE_STAIRS_UP => [0b00, 0b10],    // light area
+        TILE_STAIRS_DOWN => [0b01, 0b11],  // dark area
         _ => [0b00, 0b00],
     }
 }
@@ -74,8 +78,8 @@ pub fn render_minimap(
         (player_x, player_y)
     };
     let scale = if comic
-        && map.width() * COMIC_GLYPH_SCALE <= fb.width()
-        && map.height() * COMIC_GLYPH_SCALE <= fb.height()
+        && map.width() * COMIC_GLYPH_SCALE * 2 <= fb.width()
+        && map.height() * COMIC_GLYPH_SCALE * 2 <= fb.height()
     {
         COMIC_GLYPH_SCALE
     } else {
