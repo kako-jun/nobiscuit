@@ -669,7 +669,7 @@ static BISCUIT_DEF: SpriteDef = SpriteDef {
 };
 
 /// The garagara lottery machine (Issue #55): a box-bodied machine
-/// with the drum's round window on its front, sitting on the floor
+/// with the drum window on its front, sitting on the floor
 /// of its secret room. Until Issue #59 this art was the old GOAL
 /// marker's ball — the biscuit's exact silhouette at the biscuit's
 /// height (0.25), differing only in colour — so the goal read as a
@@ -762,8 +762,9 @@ mod tests {
 
     /// Issue #59: the garagara must not read as a biscuit. Until
     /// the fix it shared the biscuit's silhouette at the biscuit's
-    /// height and differed only in colour; now its pattern (drum
-    /// on a stand) and height are its own.
+    /// height and differed only in colour; now its pattern (a box
+    /// body with a drum window) and height are its own, and its
+    /// identity colour stays the established green.
     #[test]
     fn garagara_art_is_not_a_biscuit() {
         assert_ne!(GARAGARA_DEF.pattern, BISCUIT_DEF.pattern);
@@ -773,9 +774,20 @@ mod tests {
             GARAGARA_DEF.height_scale,
             BISCUIT_DEF.height_scale
         );
+        // Pin the machine's actual dimensions and height so a
+        // future art pass cannot silently shrink it back toward
+        // the biscuit.
+        assert_eq!(GARAGARA_DEF.height_scale, 0.55);
+        assert_eq!(GARAGARA_DEF.pattern.len(), 8);
+        assert!(GARAGARA_DEF.pattern.iter().all(|row| row.len() == 10));
+        // The '+' drum-window ring is part of the machine read.
+        assert!(GARAGARA_DEF.pattern.iter().any(|row| row.contains('+')));
         // Both stand on the floor (no floating).
         assert_eq!(GARAGARA_DEF.float_offset_scale, 0.0);
         assert_eq!(BISCUIT_DEF.float_offset_scale, 0.0);
+        // The goal's identity colour is unchanged.
+        let tex = NobiscuitTextures::default();
+        assert_eq!(tex.color(SPRITE_GARAGARA), Color::rgb(50, 220, 50));
     }
 
     #[test]

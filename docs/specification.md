@@ -156,7 +156,7 @@ const TILE_WINDOW_PASS:  u8 = 12;
 | Value | Constant | Art | Height Scale | Placement |
 |---|---|---|---|---|
 | 1 | SPRITE_BISCUIT | Round cookie (8x7 AA) | 0.25 | Floor level |
-| 2 | SPRITE_GARAGARA | Sphere with highlight (8x7 AA) | 0.25 | Floor level; exactly one per world, in the secret goal room (Issue #55). Stepping onto it clears the game |
+| 2 | SPRITE_GARAGARA | Box machine with drum window (10x8 AA) | 0.55 | Floor level; exactly one per world, in the secret goal room (Issue #55). Stepping onto it clears the game. (Art replaced in Issue #59: until then it was the abolished GOAL marker's sphere at biscuit size) |
 | 3 | — | Removed in #30 (stair arrow sprites; staircases are real geometry now) | — | — |
 | 4 | — | Removed in #30 | — | — |
 | 5 | SPRITE_DESK | Desk (8x7 AA) | 0.45 | Living rooms and bedrooms (role furniture, #38) |

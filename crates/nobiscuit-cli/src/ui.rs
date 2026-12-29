@@ -187,9 +187,14 @@ fn render_retry_prompt(fb: &mut Framebuffer) {
     render_centered_text(fb, "[Y] Retry  [N] Quit", color, y);
 }
 
+/// Pixel width of one character cell in the 3x5 bitmap font
+/// (3 px glyph + 1 px gap). The garagara prompt test pins its
+/// widths against this constant (Issue #59).
+const CENTERED_CHAR_W: usize = 4;
+
 /// Helper: render text centered horizontally at a given y position
 fn render_centered_text(fb: &mut Framebuffer, text: &str, color: Color, y0: usize) {
-    let char_w = 4;
+    let char_w = CENTERED_CHAR_W;
     let total_w = text.len() * char_w;
     let x0 = fb.width().saturating_sub(total_w) / 2;
 
@@ -368,10 +373,10 @@ mod tests {
     #[test]
     fn garagara_prompts_fit_the_minimum_framebuffer() {
         for prompt in [GARAGARA_PROMPT_SPIN, GARAGARA_PROMPT_START] {
+            let width_px = prompt.chars().count() * CENTERED_CHAR_W;
             assert!(
-                prompt.len() * 4 <= 80,
-                "prompt {prompt:?} is {} px wide, over the 80 px minimum",
-                prompt.len() * 4
+                width_px <= 80,
+                "prompt {prompt:?} is {width_px} px wide, over the 80 px minimum"
             );
             // Every character must have a real glyph: the bitmap
             // font renders unknown characters as a solid block.
@@ -387,12 +392,17 @@ mod tests {
 
     /// The garagara screen renders at the minimum size for every
     /// spin tier without panicking (the digit and prompt layout use
-    /// saturating arithmetic throughout).
+    /// saturating arithmetic throughout), and the prompt actually
+    /// lands on screen: the bottom band where it is drawn (the
+    /// last 12 rows) must contain lit pixels.
     #[test]
     fn garagara_screen_renders_at_minimum_size() {
         for spins in [0, 3, 12, 16] {
             let mut fb = Framebuffer::new(80, 48);
             render_garagara_screen(&mut fb, spins, 0.0);
+            let prompt_band_lit = (fb.height() - 12..fb.height())
+                .any(|y| (0..fb.width()).any(|x| fb.get_pixel(x, y) != Color::default()));
+            assert!(prompt_band_lit, "no prompt drawn at spins={spins}");
         }
     }
 }

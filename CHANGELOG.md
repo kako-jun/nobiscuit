@@ -17,8 +17,8 @@ All notable changes to nobiscuit are documented in this file. The format is base
   sprite, which had kept the abolished GOAL marker's ball art —
   the biscuit's exact silhouette at the biscuit's height, differing
   only in colour, so the goal read as a green biscuit — is now a
-  drum on a stand at machine height (the green identity colour is
-  unchanged). Also removed a stale test comment that still called
+  box-bodied machine with a drum window, at machine height (the
+  green identity colour is unchanged). Also removed a stale test comment that still called
   the top floor "the goal template". The rest of the audited area
   (spawn, proximity trigger, clear screen, retry flow) was checked
   and needed no changes.
