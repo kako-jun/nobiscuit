@@ -6,6 +6,25 @@ All notable changes to nobiscuit are documented in this file. The format is base
 
 ## [Unreleased]
 
+### Fixed
+- Start / garagara / goal presentation audit (Issue #59). Two
+  display defects fixed: the garagara screen's combined prompt
+  ("Press any key to spin / Enter to start", 38 characters at 4 px
+  each = 152 px) ran off the right edge of the framebuffer even at
+  120 columns and lost its ending — the prompts are now "Any key
+  to spin" before the first spin and "Enter to start" after, each
+  within the documented 80-column minimum; and the garagara
+  sprite, which had kept the abolished GOAL marker's ball art —
+  the biscuit's exact silhouette at the biscuit's height, differing
+  only in colour, so the goal read as a green biscuit — is now a
+  box-bodied machine with a drum window, at machine height (the
+  green identity colour is unchanged). Also removed stale text
+  that still described the abolished goal premise (a test comment
+  calling the top floor "the goal template"; CLAUDE.md's goal
+  template / GOAL tile mentions). The rest of the audited area
+  (spawn, proximity trigger, clear screen, retry flow) was checked
+  and needed no changes.
+
 ### Changed
 - Kitchens are no longer unique per floor (#54): beyond the water
   sets, leftover rooms may become extra kitchens — solo extras at

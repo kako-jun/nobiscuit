@@ -5,6 +5,13 @@ const BAR_WIDTH: usize = 20;
 const BAR_HEIGHT: usize = 4;
 const BAR_MARGIN: usize = 4;
 
+/// Garagara screen prompts (Issue #59). Each renders through the
+/// 3x5 bitmap font at 4 px per character and must fit the
+/// documented minimum framebuffer width of 80 px, so neither may
+/// exceed 20 characters; a test pins that.
+pub const GARAGARA_PROMPT_SPIN: &str = "Any key to spin";
+pub const GARAGARA_PROMPT_START: &str = "Enter to start";
+
 /// Render hunger bar at top-left of framebuffer
 pub fn render_hunger_bar(fb: &mut Framebuffer, hunger: f64) {
     let x0 = BAR_MARGIN;
@@ -134,7 +141,7 @@ pub fn render_game_over_screen(fb: &mut Framebuffer, timer: f64) {
     }
 }
 
-/// Render clear (escape) result screen with staged title reveal
+/// Render clear result screen with staged title reveal
 pub fn render_clear_screen(
     fb: &mut Framebuffer,
     timer: f64,
@@ -180,9 +187,14 @@ fn render_retry_prompt(fb: &mut Framebuffer) {
     render_centered_text(fb, "[Y] Retry  [N] Quit", color, y);
 }
 
+/// Pixel width of one character cell in the 3x5 bitmap font
+/// (3 px glyph + 1 px gap). The garagara prompt test pins its
+/// widths against this constant (Issue #59).
+const CENTERED_CHAR_W: usize = 4;
+
 /// Helper: render text centered horizontally at a given y position
 fn render_centered_text(fb: &mut Framebuffer, text: &str, color: Color, y0: usize) {
-    let char_w = 4;
+    let char_w = CENTERED_CHAR_W;
     let total_w = text.len() * char_w;
     let x0 = fb.width().saturating_sub(total_w) / 2;
 
@@ -247,11 +259,19 @@ pub fn render_garagara_screen(fb: &mut Framebuffer, spins: u32, shake_timer: f64
         }
     }
 
-    // Instruction text at the bottom
+    // Instruction text at the bottom. The bitmap font spends 4 px
+    // per character and the documented minimum terminal is 80
+    // columns — an 80 px framebuffer — so each prompt line stays
+    // within 20 characters. The previous combined line ("Press any
+    // key to spin / Enter to start", 38 characters = 152 px) ran
+    // off the right edge even at 120 columns and lost its ending
+    // (Issue #59). At 0 spins the one actionable fact is how to
+    // spin; once spinning, the new fact is how to start — spinning
+    // further stays possible and is taught by the first line.
     let prompt = if spins == 0 {
-        "Press any key to spin"
+        GARAGARA_PROMPT_SPIN
     } else {
-        "Press any key to spin / Enter to start"
+        GARAGARA_PROMPT_START
     };
     let prompt_color = Color::rgb(160, 160, 160);
     let prompt_y = fb.height().saturating_sub(12);
@@ -339,5 +359,50 @@ fn char_bitmap(c: char) -> [u8; 5] {
         ']' => [0b011, 0b001, 0b001, 0b001, 0b011],
         ' ' => [0b000, 0b000, 0b000, 0b000, 0b000],
         _ => [0b111, 0b111, 0b111, 0b111, 0b111], // unknown = filled block
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #59: the garagara prompts render at 4 px per character
+    /// and must fit the documented minimum terminal (80 columns =
+    /// an 80 px framebuffer). The pre-fix combined prompt was 38
+    /// characters (152 px) and clipped at 120 columns already.
+    #[test]
+    fn garagara_prompts_fit_the_minimum_framebuffer() {
+        for prompt in [GARAGARA_PROMPT_SPIN, GARAGARA_PROMPT_START] {
+            let width_px = prompt.chars().count() * CENTERED_CHAR_W;
+            assert!(
+                width_px <= 80,
+                "prompt {prompt:?} is {width_px} px wide, over the 80 px minimum"
+            );
+            // Every character must have a real glyph: the bitmap
+            // font renders unknown characters as a solid block.
+            for ch in prompt.chars() {
+                assert_ne!(
+                    char_bitmap(ch),
+                    [0b111, 0b111, 0b111, 0b111, 0b111],
+                    "prompt {prompt:?} contains {ch:?}, which has no glyph"
+                );
+            }
+        }
+    }
+
+    /// The garagara screen renders at the minimum size for every
+    /// spin tier without panicking (the digit and prompt layout use
+    /// saturating arithmetic throughout), and the prompt actually
+    /// lands on screen: the bottom band where it is drawn (the
+    /// last 12 rows) must contain lit pixels.
+    #[test]
+    fn garagara_screen_renders_at_minimum_size() {
+        for spins in [0, 3, 12, 16] {
+            let mut fb = Framebuffer::new(80, 48);
+            render_garagara_screen(&mut fb, spins, 0.0);
+            let prompt_band_lit = (fb.height() - 12..fb.height())
+                .any(|y| (0..fb.width()).any(|x| fb.get_pixel(x, y) != Color::default()));
+            assert!(prompt_band_lit, "no prompt drawn at spins={spins}");
+        }
     }
 }
