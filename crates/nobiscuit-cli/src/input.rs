@@ -8,10 +8,10 @@ pub enum GameInput {
     TurnRight,
     ToggleMinimap,
     ToggleControlMode,
-    ToggleDisplayMode, // T key — colour / comic display mode (Issue #46)
-    Confirm,           // Enter / Space — confirm selection
-    Retry,             // Y key — only meaningful in Result phase
-    Decline,           // N key — only meaningful in Result phase
+    ToggleRenderMode,
+    Confirm, // Enter / Space — confirm selection
+    Retry,   // Y key — only meaningful in Result phase
+    Decline, // N key — only meaningful in Result phase
     Quit,
     AnyKey, // Any other key — used for galagala spin
 }
@@ -73,7 +73,7 @@ pub fn poll_input(timeout: Duration) -> Option<GameInput> {
                 } if !modifiers.contains(KeyModifiers::CONTROL)
                     && !modifiers.contains(KeyModifiers::ALT) =>
                 {
-                    Some(GameInput::ToggleDisplayMode)
+                    Some(GameInput::ToggleRenderMode)
                 }
                 KeyEvent {
                     code: KeyCode::Esc, ..

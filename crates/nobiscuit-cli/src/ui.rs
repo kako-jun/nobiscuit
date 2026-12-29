@@ -12,22 +12,42 @@ const BAR_MARGIN: usize = 4;
 pub const GARAGARA_PROMPT_SPIN: &str = "Any key to spin";
 pub const GARAGARA_PROMPT_START: &str = "Enter to start";
 
-/// Render hunger bar at top-left of framebuffer
-pub fn render_hunger_bar(fb: &mut Framebuffer, hunger: f64) {
+/// Render hunger bar at top-left of framebuffer.
+/// In comic mode, critically low hunger (<= 0.3) adds a `!` beside the bar so
+/// the warning stays legible by shape without colour.
+pub fn render_hunger_bar(fb: &mut Framebuffer, hunger: f64, comic: bool) {
     let x0 = BAR_MARGIN;
     let y0 = BAR_MARGIN;
 
-    // Background (dark gray)
-    let bg = Color::rgb(40, 40, 40);
+    // In comic mode, draw a 1px black outer halo around the hunger bar so it
+    // never vanishes against a bright white ceiling.
+    if comic {
+        for y in y0.saturating_sub(1)..=(y0 + BAR_HEIGHT).min(fb.height().saturating_sub(1)) {
+            for x in x0.saturating_sub(1)..=(x0 + BAR_WIDTH).min(fb.width().saturating_sub(1)) {
+                fb.set_pixel(x, y, Color::rgb(0, 0, 0));
+            }
+        }
+    }
+
+    // Background
+    let bg = if comic {
+        Color::rgb(0, 0, 0)
+    } else {
+        Color::rgb(40, 40, 40)
+    };
     for y in y0..y0 + BAR_HEIGHT {
         for x in x0..x0 + BAR_WIDTH {
             fb.set_pixel(x, y, bg);
         }
     }
 
-    // Fill (green → yellow → red based on hunger level)
+    // Fill (green → yellow → red in color mode). Comic mode keeps it solid
+    // white at every level: a darker fill next to the white border would be
+    // inked away, and the `!` already carries the low-hunger warning.
     let fill_width = (hunger.clamp(0.0, 1.0) * BAR_WIDTH as f64) as usize;
-    let fill_color = if hunger > 0.6 {
+    let fill_color = if comic {
+        Color::rgb(255, 255, 255)
+    } else if hunger > 0.6 {
         Color::rgb(80, 200, 80) // green
     } else if hunger > 0.3 {
         Color::rgb(220, 200, 40) // yellow
@@ -41,8 +61,12 @@ pub fn render_hunger_bar(fb: &mut Framebuffer, hunger: f64) {
         }
     }
 
-    // Border (white outline)
-    let border = Color::rgb(180, 180, 180);
+    // Border (crisp solid white in comic mode so 1px outline never dithers)
+    let border = if comic {
+        Color::rgb(255, 255, 255)
+    } else {
+        Color::rgb(180, 180, 180)
+    };
     for x in x0..x0 + BAR_WIDTH {
         fb.set_pixel(x, y0, border);
         fb.set_pixel(x, y0 + BAR_HEIGHT - 1, border);
@@ -51,51 +75,96 @@ pub fn render_hunger_bar(fb: &mut Framebuffer, hunger: f64) {
         fb.set_pixel(x0, y, border);
         fb.set_pixel(x0 + BAR_WIDTH - 1, y, border);
     }
+
+    // Low-hunger shape indicator (`!`) beside the bar. Comic mode only:
+    // colour mode already turns the bar red.
+    if comic && hunger <= 0.3 {
+        let warn_x = x0 + BAR_WIDTH + 2;
+        for y in y0.saturating_sub(1)..=(y0 + 5).min(fb.height().saturating_sub(1)) {
+            for x in warn_x.saturating_sub(1)..=(warn_x + 3).min(fb.width().saturating_sub(1)) {
+                fb.set_pixel(x, y, Color::rgb(0, 0, 0));
+            }
+        }
+        draw_glyph(fb, '!', warn_x, y0, Color::rgb(255, 255, 255));
+    }
+}
+
+fn draw_glyph(fb: &mut Framebuffer, ch: char, cx: usize, y0: usize, color: Color) {
+    let bitmap = char_bitmap(ch);
+    for (row, bits) in bitmap.iter().enumerate() {
+        for col in 0..3 {
+            if bits & (1 << (2 - col)) != 0 {
+                let px = cx + col;
+                let py = y0 + row;
+                if px < fb.width() && py < fb.height() {
+                    fb.set_pixel(px, py, color);
+                }
+            }
+        }
+    }
 }
 
 /// Render floor indicator below the hunger bar (e.g. "2F")
-pub fn render_floor_indicator(fb: &mut Framebuffer, current_floor: usize, total_floors: usize) {
+pub fn render_floor_indicator(
+    fb: &mut Framebuffer,
+    current_floor: usize,
+    total_floors: usize,
+    comic: bool,
+) {
     let text = format!("{current_floor}F");
     let char_w = 4;
     let x0 = BAR_MARGIN;
     let y0 = BAR_MARGIN + BAR_HEIGHT + 2;
 
-    // Dim color for floor number, brighter if not ground floor
-    let color = if current_floor > 1 {
+    if comic {
+        let total_w = text.len() * char_w;
+        for y in y0.saturating_sub(1)..=(y0 + 5).min(fb.height().saturating_sub(1)) {
+            for x in x0.saturating_sub(1)..(x0 + total_w).min(fb.width()) {
+                fb.set_pixel(x, y, Color::rgb(0, 0, 0));
+            }
+        }
+    }
+
+    // Crisp white in comic mode so 3x5 bitmap text never dithers; dimmed/bright in color mode.
+    let color = if comic {
+        Color::rgb(255, 255, 255)
+    } else if current_floor > 1 {
         Color::rgb(200, 180, 100)
     } else {
         Color::rgb(140, 140, 140)
     };
 
     for (ci, ch) in text.chars().enumerate() {
-        let bitmap = char_bitmap(ch);
-        let cx = x0 + ci * char_w;
-        for (row, bits) in bitmap.iter().enumerate() {
-            for col in 0..3 {
-                if bits & (1 << (2 - col)) != 0 {
-                    let px = cx + col;
-                    let py = y0 + row;
-                    if px < fb.width() && py < fb.height() {
-                        fb.set_pixel(px, py, color);
-                    }
-                }
+        draw_glyph(fb, ch, x0 + ci * char_w, y0, color);
+    }
+
+    // Small dots showing total floors (bottom = 1F, top = top floor, like elevator).
+    // Active floor uses a wider 3px marker in comic mode so it stands out by shape too.
+    let dot_x = x0 + text.len() * char_w + 2;
+    if comic {
+        // Black plate so the dots survive a bright ceiling (Issue #62).
+        for y in y0.saturating_sub(1)..(y0 + total_floors * 3).min(fb.height()) {
+            for x in dot_x.saturating_sub(2)..(dot_x + 4).min(fb.width()) {
+                fb.set_pixel(x, y, Color::rgb(0, 0, 0));
             }
         }
     }
-
-    // Small dots showing total floors (bottom = 1F, top = top floor, like elevator)
-    let dot_x = x0 + text.len() * char_w + 2;
     for f in 0..total_floors {
         let dot_y = y0 + (total_floors - 1 - f) * 3;
-        let dot_color = if f + 1 == current_floor {
-            Color::rgb(255, 200, 50)
+        let is_current = f + 1 == current_floor;
+        // Comic mode marks the current floor by width only.
+        let (dot_color, dot_w) = if comic {
+            (Color::rgb(255, 255, 255), if is_current { 3 } else { 1 })
+        } else if is_current {
+            (Color::rgb(255, 200, 50), 2)
         } else {
-            Color::rgb(80, 80, 80)
+            (Color::rgb(80, 80, 80), 2)
         };
-        if dot_x < fb.width() && dot_y < fb.height() {
-            fb.set_pixel(dot_x, dot_y, dot_color);
-            if dot_x + 1 < fb.width() {
-                fb.set_pixel(dot_x + 1, dot_y, dot_color);
+        if dot_y < fb.height() {
+            for dx in 0..dot_w {
+                if dot_x + dx < fb.width() {
+                    fb.set_pixel(dot_x + dx, dot_y, dot_color);
+                }
             }
         }
     }
@@ -133,11 +202,15 @@ pub fn render_message(fb: &mut Framebuffer, text: &str, color: Color) {
 }
 
 /// Render game over result screen
-pub fn render_game_over_screen(fb: &mut Framebuffer, timer: f64) {
-    let color = Color::rgb(255, 80, 80);
+pub fn render_game_over_screen(fb: &mut Framebuffer, timer: f64, comic: bool) {
+    let color = if comic {
+        Color::rgb(255, 255, 255)
+    } else {
+        Color::rgb(255, 80, 80)
+    };
     render_centered_text(fb, "You can no longer move...", color, fb.height() / 2 - 4);
     if timer >= 2.0 {
-        render_retry_prompt(fb);
+        render_retry_prompt(fb, comic);
     }
 }
 
@@ -148,8 +221,18 @@ pub fn render_clear_screen(
     biscuits_eaten: u32,
     elapsed_time: f64,
     floors_visited: usize,
+    comic: bool,
 ) {
-    let text_color = Color::rgb(200, 255, 200);
+    let text_color = if comic {
+        Color::rgb(255, 255, 255)
+    } else {
+        Color::rgb(200, 255, 200)
+    };
+    let title_color = if comic {
+        Color::rgb(255, 255, 255)
+    } else {
+        Color::rgb(255, 255, 200)
+    };
     let center_y = fb.height() / 2 - 10;
 
     if timer < 1.5 {
@@ -157,12 +240,16 @@ pub fn render_clear_screen(
     } else if timer < 3.0 {
         render_centered_text(fb, "...nobiscuit...", text_color, center_y);
     } else if timer < 4.5 {
-        render_centered_text(fb, "...nobisuke.", Color::rgb(255, 255, 200), center_y);
+        render_centered_text(fb, "...nobisuke.", title_color, center_y);
     } else {
-        render_centered_text(fb, "...nobisuke.", Color::rgb(255, 255, 200), center_y);
+        render_centered_text(fb, "...nobisuke.", title_color, center_y);
         // Score display
         let score_y = center_y + 10;
-        let score_color = Color::rgb(180, 180, 180);
+        let score_color = if comic {
+            Color::rgb(255, 255, 255)
+        } else {
+            Color::rgb(180, 180, 180)
+        };
         let biscuit_text = format!("Biscuits  {biscuits_eaten}");
         render_centered_text(fb, &biscuit_text, score_color, score_y);
 
@@ -176,13 +263,17 @@ pub fn render_clear_screen(
     }
 
     if timer >= 6.0 {
-        render_retry_prompt(fb);
+        render_retry_prompt(fb, comic);
     }
 }
 
 /// Render "[Y] Retry  [N] Quit" prompt
-fn render_retry_prompt(fb: &mut Framebuffer) {
-    let color = Color::rgb(160, 160, 160);
+fn render_retry_prompt(fb: &mut Framebuffer, comic: bool) {
+    let color = if comic {
+        Color::rgb(255, 255, 255)
+    } else {
+        Color::rgb(160, 160, 160)
+    };
     let y = fb.height() - 12;
     render_centered_text(fb, "[Y] Retry  [N] Quit", color, y);
 }

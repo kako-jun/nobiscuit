@@ -1,5 +1,7 @@
 //! Black-box geometry oracles deliberately do not use the generator's flood fill.
 #![allow(dead_code)]
+#[path = "../src/comic.rs"]
+mod comic;
 #[path = "../src/game.rs"]
 mod game;
 #[path = "../src/heights.rs"]
@@ -16,6 +18,8 @@ mod player;
 mod textures;
 #[path = "../src/tiles.rs"]
 mod tiles;
+#[path = "../src/ui.rs"]
+mod ui;
 #[path = "../src/windows.rs"]
 mod windows;
 use nobiscuit_map::NobiscuitMap;
@@ -2426,4 +2430,196 @@ fn room_blocks_form_on_planned_floors() {
             }
         }
     }
+}
+
+/// Issue #46: comic mode renders an entire 3D scene (floor/ceiling, walls,
+/// sprites, windows, minimap, and HUD) into strictly `INK` and `PAPER` pixels
+/// with both black and white structure preserved, and displays the low-hunger
+/// `!` shape indicator independently of color.
+#[test]
+fn comic_mode_postprocess_converts_full_scene_and_preserves_ui_cues() {
+    let mut rng = StdRng::seed_from_u64(42);
+    let params = game::maze_params_from_spins(5);
+    let world = game::World::new(params.num_floors, params.width, params.height, &mut rng);
+    let (sx, sy) = world.start_position();
+    let player = player::Player::new(sx, sy);
+
+    let mut fb = Framebuffer::new(120, 72);
+    let map = world.current_map();
+    let hmap = world.current_height_map();
+    let rays = player.camera.cast_all_rays(map, fb.width(), 20.0);
+    let tex =
+        textures::NobiscuitTextures::with_floor_kinds(world.current_floor_kinds(), map.width(), 0);
+
+    termray::render_floor_ceiling(&mut fb, &rays, &tex, &hmap, &player.camera, 20.0);
+    termray::render_walls(&mut fb, &rays, &tex, &hmap, &player.camera, 20.0);
+    let projected = termray::project_sprites(
+        world.current_sprites(),
+        &player.camera,
+        &hmap,
+        fb.width(),
+        fb.height(),
+    );
+    termray::render_sprites(&mut fb, &projected, &rays, &tex, 20.0);
+    windows::render_windows(&mut fb, map, &player.camera, &rays, &projected, 20.0);
+    minimap::render_minimap(
+        &mut fb,
+        map,
+        player.camera.x,
+        player.camera.y,
+        player.camera.angle,
+        &[],
+        true,
+        false,
+        true,
+    );
+    ui::render_hunger_bar(&mut fb, 0.2, true);
+    ui::render_floor_indicator(&mut fb, 1, world.floors.len(), true);
+
+    comic::apply(&mut fb);
+
+    let mut ink_count = 0usize;
+    let mut paper_count = 0usize;
+    for y in 0..fb.height() {
+        for x in 0..fb.width() {
+            let p = fb.get_pixel(x, y);
+            if p == comic::INK {
+                ink_count += 1;
+            } else if p == comic::PAPER {
+                paper_count += 1;
+            } else {
+                panic!("non-monochrome pixel at ({x},{y}): {p:?}");
+            }
+        }
+    }
+    assert!(ink_count > 0 && paper_count > 0);
+
+    // Low-hunger `!` shape indicator sits at x = 4 + 20 + 2 = 26, center col = 27, rows 4..=8.
+    let mut fb_ok = Framebuffer::new(80, 24);
+    ui::render_hunger_bar(&mut fb_ok, 0.8, true);
+    comic::apply(&mut fb_ok);
+
+    let mut fb_low = Framebuffer::new(80, 24);
+    ui::render_hunger_bar(&mut fb_low, 0.2, true);
+    comic::apply(&mut fb_low);
+
+    // The `!` glyph sets white pixels at (27, 4), (27, 5), (27, 6), (27, 8) only when hunger <= 0.3.
+    for y in [4usize, 5, 6, 8] {
+        assert_eq!(fb_low.get_pixel(27, y), comic::PAPER);
+        assert_eq!(fb_ok.get_pixel(27, y), comic::INK);
+    }
+}
+
+/// Issue #62: every floor dot survives the comic tone pass.
+#[test]
+fn comic_floor_dots_all_survive_the_tone_pass() {
+    let mut fb = Framebuffer::new(80, 48);
+    fb.clear(Color::rgb(255, 255, 255));
+    ui::render_floor_indicator(&mut fb, 1, 3, true);
+    comic::apply(&mut fb);
+    // Dots sit at x = 4 + "1F" (8 px) + 2 = 14, rows 10, 13 and 16.
+    for y in [10, 13, 16] {
+        assert_eq!(fb.get_pixel(14, y), comic::PAPER, "dot at row {y}");
+    }
+}
+
+/// Issue #62: the fill keeps its width after the ink pass at any hunger.
+#[test]
+fn comic_hunger_fill_survives_the_tone_pass() {
+    for (hunger, filled) in [(1.0, 20), (0.5, 10), (0.3, 6), (0.1, 2), (0.0, 0)] {
+        let mut fb = Framebuffer::new(80, 48);
+        fb.clear(Color::rgb(230, 225, 210));
+        ui::render_hunger_bar(&mut fb, hunger, true);
+        comic::apply(&mut fb);
+        // Interior of the bar at (4, 4) 20x4, inside its 1 px border.
+        for y in [5, 6] {
+            for x in 1..19 {
+                let want = if x < filled { comic::PAPER } else { comic::INK };
+                assert_eq!(fb.get_pixel(4 + x, y), want, "hunger {hunger} ({x},{y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn comic_result_screens_keep_their_text_through_the_tone_pass() {
+    let screens: [fn(&mut Framebuffer); 2] = [
+        |fb| ui::render_game_over_screen(fb, 7.0, true),
+        |fb| ui::render_clear_screen(fb, 7.0, 3, 75.0, 2, true),
+    ];
+    for draw in screens {
+        let mut fb = Framebuffer::new(160, 100);
+        draw(&mut fb);
+        let before: Vec<Color> = (0..100)
+            .flat_map(|y| (0..160).map(move |x| (x, y)))
+            .map(|(x, y)| fb.get_pixel(x, y))
+            .collect();
+        assert!(before.contains(&comic::PAPER));
+        assert!(before.iter().all(|&c| c == comic::INK || c == comic::PAPER));
+        comic::apply(&mut fb);
+        for (i, &c) in before.iter().enumerate() {
+            assert_eq!(fb.get_pixel(i % 160, i / 160), c, "pixel {i}");
+        }
+    }
+}
+
+/// A 15x13 open floor with one fusuma, drawn as a comic minimap.
+fn comic_minimap(w: usize, h: usize, visited: &[Vec<bool>], reveal: bool) -> Framebuffer {
+    let mut m = NobiscuitMap::new(15, 13);
+    for y in 0..13 {
+        for x in 0..15 {
+            m.set(x, y, TILE_EMPTY);
+        }
+    }
+    m.set(1, 1, TILE_DOOR_FUSUMA);
+    let mut fb = Framebuffer::new(w, h);
+    fb.clear(Color::rgb(100, 100, 100));
+    minimap::render_minimap(&mut fb, &m, 7.5, 6.5, 0.0, visited, reveal, true, true);
+    fb
+}
+
+#[test]
+fn comic_minimap_uses_3px_cells_only_within_half_the_screen() {
+    let grey = Color::rgb(100, 100, 100);
+    // 45x39 px is at most half of 90x78: 3 px cells, flush right.
+    let big = comic_minimap(90, 78, &[], true);
+    let (ox, oy) = (90 - 45, (78 - 39) / 2);
+    for (px, want) in [(0, comic::INK), (1, comic::PAPER), (2, comic::INK)] {
+        assert_eq!(big.get_pixel(ox + 3 + px, oy + 3), want, "3 px fusuma");
+    }
+    // One pixel narrower and it falls back to 2 px cells (30x26).
+    let small = comic_minimap(89, 78, &[], true);
+    let (ox, oy) = (89 - 30, (78 - 26) / 2);
+    assert_eq!(small.get_pixel(ox + 2, oy + 2), comic::INK);
+    assert_eq!(small.get_pixel(ox + 3, oy + 2), comic::PAPER);
+    assert_eq!(small.get_pixel(ox - 3, oy + 2), grey);
+}
+
+#[test]
+fn comic_minimap_has_a_checkered_fog_rim_and_a_ringed_player() {
+    let mut visited = vec![vec![false; 15]; 13];
+    for row in &mut visited[5..8] {
+        row[6..9].fill(true);
+    }
+    let fb = comic_minimap(90, 78, &visited, false);
+    let (ox, oy) = (90 - 45, (78 - 39) / 2);
+    let (left, top) = (ox + 6 * 3, oy + 5 * 3);
+    for (dx, dy) in [(1, 0), (2, 0), (1, 1), (2, 3)] {
+        let (x, y) = (left - dx, top + dy);
+        let want = if (x + y) % 2 == 0 {
+            comic::INK
+        } else {
+            comic::PAPER
+        };
+        assert_eq!(fb.get_pixel(x, y), want, "rim ({x},{y})");
+    }
+    assert_eq!(fb.get_pixel(left - 3, top), Color::rgb(100, 100, 100));
+    // Player at cell (7.5, 6.5): paper centre, ink ring, paper ring, and
+    // an ink heading line pointing east.
+    let (px, py) = (ox + 22, oy + 19);
+    assert_eq!(fb.get_pixel(px, py), comic::PAPER);
+    assert_eq!(fb.get_pixel(px - 1, py), comic::INK);
+    assert_eq!(fb.get_pixel(px, py - 1), comic::INK);
+    assert_eq!(fb.get_pixel(px - 2, py), comic::PAPER);
+    assert_eq!(fb.get_pixel(px + 5, py), comic::INK);
 }

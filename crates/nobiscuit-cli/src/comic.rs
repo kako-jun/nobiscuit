@@ -1,77 +1,150 @@
-//! Comic mode (Issue #46): a final-frame post-process that renders
-//! the whole frame — 3D view, minimap and HUD — in black & white
-//! screentones only, like a manga page.
+//! Monochrome manga post-processing with ink outlines and luminance-banded
+//! screentones (Issue #46).
 //!
-//! Design: each pixel's luminance is quantised into [`TONE_BANDS`]
-//! brightness bands, and each band is drawn as a halftone pattern
-//! whose ink density is fixed per band (dense dots for dark bands,
-//! sparse dots for bright bands, solid black / pure white at the
-//! endpoints). The nominal densities are 1.0 / 0.8 / 0.6 / 0.4 /
-//! 0.2 / 0.0; a 4x4 matrix realises them as 16 / 13 / 10 / 6 / 3 / 0
-//! ink pixels per period. The pattern is a 4x4 Bayer ordered
-//! dither, so the mapping is a pure function of (luminance, x, y)
-//! and can be pinned by tests. Textures and generation are
-//! untouched; this runs on the finished framebuffer only.
+//! Runs as a final framebuffer pass right before terminal presentation so that
+//! 3D walls, floors, sprites, windows, minimap, and HUD are all rendered in a
+//! consistent black-and-white manga style without modifying textures or maze
+//! generation.
 
 use termray::{Color, Framebuffer};
 
-/// Display mode, toggled in-game with the `T` key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DisplayMode {
+/// Pure black ink used in comic mode.
+pub const INK: Color = Color::rgb(0, 0, 0);
+/// Pure white paper used in comic mode.
+pub const PAPER: Color = Color::rgb(255, 255, 255);
+
+/// Minimum luminance drop between a pixel and a brighter 4-neighbor to draw a
+/// 1px manga ink outline on the darker side of the boundary.
+const EDGE_THRESHOLD: u8 = 28;
+/// Minimum chroma difference between a pixel and a more vibrant 4-neighbor to
+/// draw a 1px ink outline (keeps golden biscuits and goals outlined against
+/// similar-luminance tatami floors).
+const CHROMA_EDGE_THRESHOLD: u8 = 40;
+/// High-chroma foreground accents (biscuits, goal orbs) get a luminance lift
+/// so they read as bright inked objects rather than blending into floor tones.
+const ACCENT_CHROMA_MIN: u8 = 70;
+const ACCENT_LUMA_MIN: u8 = 85;
+
+/// Visual rendering mode toggled during play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderMode {
+    /// Standard 24-bit true-color rendering.
+    #[default]
     Color,
+    /// Black-and-white manga rendering with ink outlines and screentones.
     Comic,
 }
 
-/// Number of brightness bands, including the pure-black and
-/// pure-white endpoint bands.
-pub const TONE_BANDS: usize = 6;
+impl RenderMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            RenderMode::Color => RenderMode::Comic,
+            RenderMode::Comic => RenderMode::Color,
+        }
+    }
 
-/// 4x4 Bayer ordered-dither matrix (values 0..16).
-const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-
-/// Rec.601 luminance of a colour, in 0.0..=1.0.
-pub fn luminance(color: Color) -> f64 {
-    (0.299 * color.r as f64 + 0.587 * color.g as f64 + 0.114 * color.b as f64) / 255.0
-}
-
-/// Brightness band for a luminance: 0 is the darkest band,
-/// `TONE_BANDS - 1` the brightest. Monotonic in luminance.
-pub fn tone_band(luminance: f64) -> usize {
-    let l = luminance.clamp(0.0, 1.0);
-    ((l * TONE_BANDS as f64) as usize).min(TONE_BANDS - 1)
-}
-
-/// Ink coverage of a band: the fraction of pixels drawn black.
-/// Band 0 is solid ink (1.0), the top band is paper white (0.0),
-/// and density strictly decreases as bands get brighter.
-pub fn band_density(band: usize) -> f64 {
-    debug_assert!(band < TONE_BANDS);
-    1.0 - band as f64 / (TONE_BANDS - 1) as f64
-}
-
-/// Whether the pixel at (x, y) with the given luminance is ink
-/// (black) in comic mode. Pure: same inputs, same answer.
-pub fn is_ink(luminance: f64, x: usize, y: usize) -> bool {
-    let density = band_density(tone_band(luminance));
-    let threshold = (BAYER4[y % 4][x % 4] as f64 + 0.5) / 16.0;
-    threshold < density
-}
-
-/// The comic-mode colour (pure black or pure white) for one pixel.
-pub fn tone_color(luminance: f64, x: usize, y: usize) -> Color {
-    if is_ink(luminance, x, y) {
-        Color::rgb(0, 0, 0)
-    } else {
-        Color::rgb(255, 255, 255)
+    pub fn label(self) -> &'static str {
+        match self {
+            RenderMode::Color => "COLOR",
+            RenderMode::Comic => "COMIC",
+        }
     }
 }
 
-/// Rewrite every pixel of the framebuffer as a screentone pixel.
-pub fn apply_comic(fb: &mut Framebuffer) {
+/// Perceived luminance in `0..=255` (Rec. 601 integer approximation).
+pub fn luminance(c: Color) -> u8 {
+    ((77 * c.r as u32 + 150 * c.g as u32 + 29 * c.b as u32) >> 8) as u8
+}
+
+/// Simple RGB chroma (`max - min`) used to separate vibrant foreground pickups
+/// (biscuits, goals) from low-chroma architectural surfaces in monochrome mode.
+fn chroma(c: Color) -> u8 {
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    max - min
+}
+
+/// Map a luminance value and framebuffer coordinate to pure `INK` or `PAPER`
+/// using seven ordered manga screentone bands (strictly increasing paper
+/// density: 0%, 12.5%, 33.3%, 50%, 75%, 93.75%, 100%).
+pub fn tone_pixel(luma: u8, x: usize, y: usize) -> Color {
+    let is_paper = match luma {
+        // Band 0: solid ink (deep shadows, dark outlines, void)
+        0..=35 => false,
+        // Band 1: sparse staggered white dots (12.5% paper)
+        36..=72 => y % 2 == 0 && (x + (y / 2) * 2) % 4 == 0,
+        // Band 2: diagonal manga hatching (33.3% paper)
+        73..=110 => (x + y) % 3 == 0,
+        // Band 3: 50% checkerboard halftone (50% paper)
+        111..=145 => (x + y) % 2 == 0,
+        // Band 4: light black-dot screentone (75% paper)
+        146..=188 => !(x % 2 == 0 && y % 2 == 0),
+        // Band 5: very light manga dot tone (93.75% paper)
+        189..=222 => !(x % 4 == 0 && y % 4 == 0),
+        // Band 6: solid paper (bright ceiling, shoji, crisp HUD text)
+        223..=255 => true,
+    };
+    if is_paper { PAPER } else { INK }
+}
+
+/// Convert the entire framebuffer in-place to monochrome manga ink outlines
+/// and screentones.
+pub fn apply(fb: &mut Framebuffer) {
+    let w = fb.width();
+    let h = fb.height();
+    let mut luma_buf = vec![0u8; w * h];
+    let mut chroma_buf = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let c = fb.get_pixel(x, y);
+            luma_buf[y * w + x] = luminance(c);
+            chroma_buf[y * w + x] = chroma(c);
+        }
+    }
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let luma = luma_buf[idx];
+            let chr = chroma_buf[idx];
+
+            let neighbors = [
+                (x + 1 < w).then(|| idx + 1),
+                (x > 0).then(|| idx - 1),
+                (y + 1 < h).then(|| idx + w),
+                (y > 0).then(|| idx - w),
+            ];
+
+            // Draw a 1px ink outline on the darker (or lower-chroma) side of
+            // sharp boundaries without eating white HUD text or bright pickups.
+            let is_outline = neighbors.into_iter().flatten().any(|n| {
+                luma_buf[n].saturating_sub(luma) >= EDGE_THRESHOLD
+                    || chroma_buf[n].saturating_sub(chr) >= CHROMA_EDGE_THRESHOLD
+            });
+
+            let out = if is_outline {
+                INK
+            } else {
+                let effective_luma = if chr >= ACCENT_CHROMA_MIN && luma >= ACCENT_LUMA_MIN {
+                    luma.saturating_add(chr)
+                } else {
+                    luma
+                };
+                tone_pixel(effective_luma, x, y)
+            };
+            fb.set_pixel(x, y, out);
+        }
+    }
+}
+
+/// For the lottery screen, which is only text on black: every lit pixel
+/// becomes paper, so grey glyphs are never broken up by a screentone.
+pub fn whiten_text(fb: &mut Framebuffer) {
     for y in 0..fb.height() {
         for x in 0..fb.width() {
-            let lum = luminance(fb.get_pixel(x, y));
-            fb.set_pixel(x, y, tone_color(lum, x, y));
+            if fb.get_pixel(x, y) != INK {
+                fb.set_pixel(x, y, PAPER);
+            }
         }
     }
 }
@@ -80,157 +153,125 @@ pub fn apply_comic(fb: &mut Framebuffer) {
 mod tests {
     use super::*;
 
-    /// Centre luminance of a band — a representative input that
-    /// quantises to that band.
-    fn band_centre(band: usize) -> f64 {
-        (band as f64 + 0.5) / TONE_BANDS as f64
-    }
+    #[test]
+    fn render_mode_defaults_to_color_and_toggles() {
+        let mode = RenderMode::default();
+        assert_eq!(mode, RenderMode::Color);
+        assert_eq!(mode.label(), "COLOR");
 
-    /// Number of ink pixels over one full 4x4 Bayer period.
-    fn ink_count(luminance: f64) -> usize {
-        let mut n = 0;
-        for y in 0..4 {
-            for x in 0..4 {
-                if is_ink(luminance, x, y) {
-                    n += 1;
-                }
-            }
-        }
-        n
+        let comic = mode.toggle();
+        assert_eq!(comic, RenderMode::Comic);
+        assert_eq!(comic.label(), "COMIC");
+        assert_eq!(comic.toggle(), RenderMode::Color);
     }
 
     #[test]
-    fn luminance_endpoints() {
-        assert_eq!(luminance(Color::rgb(0, 0, 0)), 0.0);
-        assert!((luminance(Color::rgb(255, 255, 255)) - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn bands_are_monotonic_in_luminance() {
-        let mut prev = tone_band(0.0);
-        assert_eq!(prev, 0);
-        for i in 1..=100 {
-            let band = tone_band(i as f64 / 100.0);
-            assert!(band >= prev, "band went down at luminance {}", i);
-            prev = band;
-        }
-        assert_eq!(prev, TONE_BANDS - 1);
-    }
-
-    #[test]
-    fn band_density_strictly_decreases_with_brightness() {
-        for band in 1..TONE_BANDS {
-            assert!(band_density(band) < band_density(band - 1));
-        }
-        assert_eq!(band_density(0), 1.0);
-        assert_eq!(band_density(TONE_BANDS - 1), 0.0);
-    }
-
-    #[test]
-    fn headline_numbers_are_pinned_literally() {
-        // The docs quote 6 bands with densities 1.0..0.0; pin the
-        // numbers themselves, not just their relationships, so a
-        // silent change of TONE_BANDS or the density formula fails.
-        assert_eq!(TONE_BANDS, 6);
-        let expected = [1.0, 0.8, 0.6, 0.4, 0.2, 0.0];
-        for (band, &want) in expected.iter().enumerate() {
-            let got = band_density(band);
-            assert!((got - want).abs() < 1e-9, "band {band}: {got} != {want}");
-        }
-        // Ink pixels per 4x4 Bayer period, per band.
-        let counts: Vec<usize> = (0..TONE_BANDS).map(|b| ink_count(band_centre(b))).collect();
-        assert_eq!(counts, vec![16, 13, 10, 6, 3, 0]);
-    }
-
-    #[test]
-    fn mid_band_pattern_is_pinned() {
-        // Golden 4x4 pattern for band 2 (nominal density 0.6: ink
-        // where the Bayer value is <= 9). Pins the matrix itself,
-        // not just its per-band counts.
-        let expected = [
-            [true, true, true, false],
-            [false, true, false, true],
-            [true, false, true, true],
-            [false, true, false, true],
-        ];
-        for (y, row) in expected.iter().enumerate() {
-            for (x, &want) in row.iter().enumerate() {
-                assert_eq!(is_ink(band_centre(2), x, y), want, "at ({x}, {y})");
+    fn whitened_text_survives_the_tone_pass() {
+        let mut fb = Framebuffer::new(8, 8);
+        fb.set_pixel(3, 3, Color::rgb(160, 160, 160));
+        whiten_text(&mut fb);
+        apply(&mut fb);
+        for y in 0..8 {
+            for x in 0..8 {
+                let want = if (x, y) == (3, 3) { PAPER } else { INK };
+                assert_eq!(fb.get_pixel(x, y), want, "({x},{y})");
             }
         }
     }
 
     #[test]
-    fn endpoint_bands_are_solid() {
-        // Darkest band: every pixel ink. Brightest band: none.
-        assert_eq!(ink_count(band_centre(0)), 16);
-        assert_eq!(ink_count(0.0), 16);
-        assert_eq!(ink_count(band_centre(TONE_BANDS - 1)), 0);
-        assert_eq!(ink_count(1.0), 0);
-    }
-
-    #[test]
-    fn realised_density_orders_with_bands() {
-        // The Bayer pattern must realise the per-band densities in
-        // order: each brighter band inks strictly fewer pixels than
-        // the one before.
-        let mut prev = usize::MAX;
-        for band in 0..TONE_BANDS {
-            let n = ink_count(band_centre(band));
-            assert!(
-                n < prev || band == 0,
-                "band {band} inked {n}, previous {prev}"
-            );
-            prev = n;
+    fn apply_outputs_strictly_ink_and_paper() {
+        let mut fb = Framebuffer::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                fb.set_pixel(
+                    x,
+                    y,
+                    Color::rgb((x * 8) as u8, (y * 8) as u8, ((x + y) * 4) as u8),
+                );
+            }
         }
-    }
-
-    #[test]
-    fn pattern_repeats_every_four_pixels() {
-        for &(x, y) in &[(0, 0), (1, 2), (5, 7), (13, 3)] {
-            assert_eq!(is_ink(0.5, x, y), is_ink(0.5, x + 4, y));
-            assert_eq!(is_ink(0.5, x, y), is_ink(0.5, x, y + 4));
-        }
-    }
-
-    #[test]
-    fn apply_comic_outputs_only_black_and_white() {
-        let mut fb = Framebuffer::new(16, 16);
-        fb.clear(Color::rgb(120, 60, 200));
-        apply_comic(&mut fb);
-        let mut saw_black = false;
-        let mut saw_white = false;
-        for y in 0..16 {
-            for x in 0..16 {
+        apply(&mut fb);
+        for y in 0..32 {
+            for x in 0..32 {
                 let p = fb.get_pixel(x, y);
                 assert!(
-                    p == Color::rgb(0, 0, 0) || p == Color::rgb(255, 255, 255),
-                    "unexpected colour {p:?} at ({x}, {y})"
+                    p == INK || p == PAPER,
+                    "pixel ({x},{y}) was neither INK nor PAPER: {p:?}"
                 );
-                saw_black |= p == Color::rgb(0, 0, 0);
-                saw_white |= p == Color::rgb(255, 255, 255);
             }
         }
-        // A mid-luminance fill must dither into a mix, not a solid.
-        assert!(saw_black && saw_white);
     }
 
     #[test]
-    fn apply_comic_keeps_solid_endpoints_solid() {
-        let mut fb = Framebuffer::new(8, 8);
-        fb.clear(Color::rgb(255, 255, 255));
-        apply_comic(&mut fb);
-        for y in 0..8 {
+    fn tone_bands_have_strictly_increasing_paper_density() {
+        // 12x12 is a common multiple of 2, 3, and 4 so every pattern tiles evenly.
+        let samples = [10u8, 50, 90, 130, 165, 205, 240];
+        let mut prev_ratio = -1.0_f64;
+        for luma in samples {
+            let mut paper_count = 0usize;
+            for y in 0..12 {
+                for x in 0..12 {
+                    if tone_pixel(luma, x, y) == PAPER {
+                        paper_count += 1;
+                    }
+                }
+            }
+            let ratio = paper_count as f64 / 144.0;
+            assert!(
+                ratio > prev_ratio,
+                "band luma={luma} ratio={ratio} did not exceed previous {prev_ratio}"
+            );
+            prev_ratio = ratio;
+        }
+        assert!((prev_ratio - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sharp_boundary_inks_darker_side_without_erasing_bright_side() {
+        let mut fb = Framebuffer::new(8, 4);
+        for y in 0..4 {
             for x in 0..8 {
-                assert_eq!(fb.get_pixel(x, y), Color::rgb(255, 255, 255));
+                let c = if x < 4 {
+                    Color::rgb(240, 240, 240)
+                } else {
+                    Color::rgb(170, 170, 170)
+                };
+                fb.set_pixel(x, y, c);
             }
         }
-        fb.clear(Color::rgb(0, 0, 0));
-        apply_comic(&mut fb);
-        for y in 0..8 {
-            for x in 0..8 {
-                assert_eq!(fb.get_pixel(x, y), Color::rgb(0, 0, 0));
+        apply(&mut fb);
+        for y in 0..4 {
+            assert_eq!(fb.get_pixel(3, y), PAPER, "bright side must stay paper");
+            assert_eq!(fb.get_pixel(4, y), INK, "darker seam must be inked");
+        }
+    }
+
+    #[test]
+    fn biscuit_on_similar_luma_floor_gets_ink_outline_and_bright_fill() {
+        // Golden biscuit (220, 180, 80 -> luma 180, chroma 140) on a muted
+        // tatami floor of nearly identical luminance (175, 180, 160 -> luma 176, chroma 20).
+        let floor = Color::rgb(175, 180, 160);
+        let biscuit = Color::rgb(220, 180, 80);
+        let mut fb = Framebuffer::new(10, 10);
+        for y in 0..10 {
+            for x in 0..10 {
+                let c = if (3..7).contains(&x) && (3..7).contains(&y) {
+                    biscuit
+                } else {
+                    floor
+                };
+                fb.set_pixel(x, y, c);
             }
         }
+        apply(&mut fb);
+        // Biscuit interior renders bright solid PAPER.
+        assert_eq!(fb.get_pixel(4, 4), PAPER);
+        assert_eq!(fb.get_pixel(5, 5), PAPER);
+        // Adjacent floor ring gets a crisp INK outline around the biscuit.
+        assert_eq!(fb.get_pixel(2, 4), INK);
+        assert_eq!(fb.get_pixel(7, 4), INK);
+        assert_eq!(fb.get_pixel(4, 2), INK);
+        assert_eq!(fb.get_pixel(4, 7), INK);
     }
 }
