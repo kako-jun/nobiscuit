@@ -29,4 +29,9 @@ pub enum FloorKind {
     Wood,
     Water,
     Stone,
+    /// The green carpet over the tatami in a Nobita-set bedroom
+    /// (Issue #58): part of the furniture set (desk + closet +
+    /// carpet) that marks a room as "Nobita's room" — the real one
+    /// and the fakes alike.
+    Carpet,
 }

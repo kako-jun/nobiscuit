@@ -8,7 +8,8 @@ use std::rc::Rc;
 use termray::{Color, FloorTexturer, HitSide, SpriteArt, SpriteDef, TileType, WallTexturer};
 
 use crate::game::{
-    SPRITE_BISCUIT, SPRITE_DESK, SPRITE_FRIDGE, SPRITE_GARAGARA, SPRITE_TANSU, SPRITE_TV,
+    SPRITE_BISCUIT, SPRITE_CLOSET, SPRITE_DESK, SPRITE_FRIDGE, SPRITE_GARAGARA, SPRITE_TANSU,
+    SPRITE_TV,
 };
 use crate::tiles::{
     FloorKind, TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_SHOJI,
@@ -531,6 +532,9 @@ fn floor_kind_color(kind: FloorKind, wx: f64, wy: f64, brightness: f64) -> Color
         FloorKind::Wood => Color::rgb(154, 107, 66),
         FloorKind::Water => Color::rgb(176, 196, 200),
         FloorKind::Stone => Color::rgb(155, 150, 140),
+        // The green carpet of Nobita's room (Issue #58): the anime
+        // palette approximation #77A869 from the Issue #38 research.
+        FloorKind::Carpet => Color::rgb(119, 168, 105),
     };
     let tx = wx.fract().abs();
     let ty = wy.fract().abs();
@@ -593,6 +597,14 @@ fn floor_kind_color(kind: FloorKind, wx: f64, wy: f64, brightness: f64) -> Color
             } else {
                 base.darken(brightness * checker * variation)
             }
+        }
+        FloorKind::Carpet => {
+            // Carpet pile (Issue #58): a flat green with fine fibre
+            // grain — no weave bands and no edging, so it reads as a
+            // rug laid over the room, not as another floor material.
+            let fibre = 0.96 + 0.04 * fine_grain(wx, wy, 16.0, 31);
+            let nap = 0.98 + 0.02 * (((wx * 40.0).floor() as i64).rem_euclid(2) as f64);
+            base.darken(brightness * variation * fibre * nap)
         }
         FloorKind::Stone => {
             // Sanwado (Issue #10): big mortar slabs — joints every two
@@ -723,6 +735,17 @@ static FRIDGE_DEF: SpriteDef = SpriteDef {
     float_offset_scale: 0.0,
 };
 
+/// The closet (oshiire) of the Nobita furniture set (Issue #58): a
+/// pair of fusuma fronts with a centre stile and a top rail — the
+/// storage Doraemon sleeps in, drawn as one tall furniture piece.
+static CLOSET_DEF: SpriteDef = SpriteDef {
+    pattern: &[
+        "########", "#..##..#", "#..##..#", "#..##..#", "########", "#..##..#", "########",
+    ],
+    height_scale: 0.85,
+    float_offset_scale: 0.0,
+};
+
 static FALLBACK_DEF: SpriteDef = SpriteDef {
     pattern: &["..##..", ".####.", "######", ".####.", "..##.."],
     height_scale: 0.25,
@@ -738,6 +761,7 @@ impl SpriteArt for NobiscuitTextures {
             SPRITE_TANSU => &TANSU_DEF,
             SPRITE_TV => &TV_DEF,
             SPRITE_FRIDGE => &FRIDGE_DEF,
+            SPRITE_CLOSET => &CLOSET_DEF,
             _ => &FALLBACK_DEF,
         })
     }
@@ -750,6 +774,8 @@ impl SpriteArt for NobiscuitTextures {
             SPRITE_TANSU => Color::rgb(110, 75, 45),
             SPRITE_TV => Color::rgb(60, 60, 70),
             SPRITE_FRIDGE => Color::rgb(225, 228, 230),
+            // Fusuma paper cream for the closet fronts (Issue #58).
+            SPRITE_CLOSET => Color::rgb(228, 219, 196),
             _ => Color::rgb(255, 255, 255),
         }
     }

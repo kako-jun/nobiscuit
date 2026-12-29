@@ -26,6 +26,42 @@ All notable changes to nobiscuit are documented in this file. The format is base
   and needed no changes.
 
 ### Changed
+- Consecutive runs are no longer a kitchen-only trick (#58, owner
+  ruling 2026-12-29): toilets, baths and living rooms line up too.
+  Each role rolls its own layout-hash gate (toilets 8%, baths 8%,
+  living rooms 6%) and converts one chain of 2–3 leftover bedrooms,
+  as additions outside the #47 blocks, so the block guarantees
+  (water set, living continuation, bedroom + closet) survive and
+  the start/genkan roles are never converted; measured at 31x25
+  over seeds 0..200, runs appear on 8.5% (toilet), 5% (bath) and
+  5.5% (living) of floors, spread over the whole floor. Corridors
+  run too: on an 8% geometry-hash roll the main corridor spans its
+  whole band — a corridor counts as long at 20+ interior cells, and
+  the full-band event only fires where the full span reaches that
+  metric (realised on 5.5% of layout-path and 11.2% of planned
+  floors at 31x25). And Nobita's room has fakes: bedrooms other
+  than the start and goal rooms may carry the full Nobita
+  furniture set — a new closet (oshiire) sprite, a desk and the new
+  green-carpet floor material — singly (8 per mille per room) or
+  in a consecutive cluster (10% roll); the start and goal rooms are
+  forced to the identical set, so the ONLY distinction of the real
+  goal room remains the garagara, and fakes never hold one (a
+  furniture-signature test pins start = goal = fake). The new
+  passes (role runs, nobita clusters, the corridor roll) select
+  chains by a mixed (splitmix64) geometry hash — the raw hash
+  minimum leaned measurably against one ninth of the floor —
+  while the #54 kitchen pass keeps the raw key, so its pinned
+  seeds stay bit-identical.
+  Adapted oracles, each with its reason: the living room is no
+  longer unique (role counts assert >= 1); out-of-block baths and
+  toilets are legitimate only as members of a same-role run (the
+  water-block oracle, extending the #54 kitchen exemption); the
+  wall-to-wall corridor ban now exempts a full-band span that
+  reaches the long-corridor metric; the window-run rate band is
+  re-measured at 26/1000 (role runs convert bedrooms to
+  window-ineligible water roles, so marginal runs fall short);
+  the seed-42 biscuit total at spins=16 shifts by +1 (a role-run
+  conversion changes an opening on one of its twelve floors).
 - Kitchens are no longer unique per floor (#54): beyond the water
   sets, leftover rooms may become extra kitchens — solo extras at
   6 per mille per room, and on a 10% layout-hash roll one consecutive run of

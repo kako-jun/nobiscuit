@@ -35,6 +35,49 @@ const DOOR_ZONE_MIN_EDGES: usize = 3;
 /// one wall line (Issue #45).
 const WINDOW_RUN_MIN_OPENINGS: usize = 4;
 
+/// Issue #58: corridor runs. A floor's main corridor normally spans
+/// part of its band; occasionally it chains across the whole band —
+/// a corridor zone noticeably longer than usual. The metric is the
+/// main corridor's interior length in cells: a corridor counts as a
+/// LONG corridor run at `CORRIDOR_LONG_MIN_CELLS` or more, a length
+/// the ordinary partial span (about two thirds of the band) reaches
+/// only on the widest floors, while a full-band span reaches it at
+/// every standard width (25 cells wide and up). The full-band event
+/// is only rolled where the full span would actually reach the
+/// metric (a small floor's whole band is short, not a run), and it
+/// is rolled on the band's segment geometry hash
+/// (`corridor_run_roll`), so it consumes no rng and its placement
+/// carries no positional signal (Issue #45 principle).
+pub const CORRIDOR_LONG_MIN_CELLS: usize = 20;
+/// Chance (percent, rolled on the corridor band's geometry hash)
+/// that the main corridor spans its whole band (Issue #58).
+pub const CORRIDOR_RUN_CHANCE_PCT: u64 = 8;
+
+/// The corridor-run roll (Issue #58): FNV-1a over the floor size and
+/// the corridor band's segment pitches, salted — the same hash family
+/// as `block_jitter`, non-monotonic in every input, so a hit says
+/// nothing about where the band sits. Returns true when the corridor
+/// chains across the whole band.
+fn corridor_run_roll(width: usize, height: usize, seg_pitches: &[usize]) -> bool {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for v in [width, height]
+        .iter()
+        .copied()
+        .chain(seg_pitches.iter().copied())
+    {
+        h ^= v as u64 + 0x9e37_79b9_7f4a_7c15;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h ^= 58_u64.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // The splitmix64 finalizer (`mix64`) before the modulo: the
+    // segment geometry takes only a few hundred distinct values per
+    // floor size, and raw FNV low bits correlate across them (the
+    // two generation paths measured 7.5% and 4.2% against the 8%
+    // gate before the finalizer). The mixed bits land at the named
+    // rate on both.
+    (mix64(h) % 100) < CORRIDOR_RUN_CHANCE_PCT
+}
+
 /// What the anomaly rolls did to one floor (Issue #45), reported by
 /// `connect_regions` so tests can pin the distribution instead of
 /// guessing from screenshots.
@@ -145,10 +188,30 @@ pub struct Room {
     pub w: usize,
     pub h: usize,
     pub role: RoomRole,
+    /// Carries the full Nobita furniture set (Issue #58): the room is
+    /// dressed as "Nobita's room" — desk, closet and the green carpet.
+    /// Set on some spare bedrooms as decoys (fakes); the game also
+    /// forces the set onto the start room and the secret goal room,
+    /// so the set alone never identifies the real goal room — only
+    /// the garagara does (Issue #55). Always false for non-bedrooms.
+    pub nobita: bool,
+}
+
+/// The floor material a room's cells are laid with: the role's
+/// material, except that a Nobita-set bedroom lies on the green
+/// carpet instead of bare tatami (Issue #58).
+fn room_floor_kind(room: &Room) -> FloorKind {
+    if room.nobita {
+        FloorKind::Carpet
+    } else {
+        room.role.floor_kind()
+    }
 }
 
 impl Room {
-    fn contains(self, x: usize, y: usize) -> bool {
+    /// Whether the cell lies inside the room's interior. Public for
+    /// the game's start/goal/fake-room oracles (Issue #58).
+    pub fn contains(self, x: usize, y: usize) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
     fn area(self) -> usize {
@@ -284,7 +347,10 @@ fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Vec<Ro
 
     // Corridor extent: a contiguous run of segments in the corridor band,
     // at least 3 segments when the floor has that many, but never the
-    // whole band when there are segments to spare.
+    // whole band when there are segments to spare — except on the
+    // corridor-run roll (Issue #58): occasionally the corridor chains
+    // across the entire band, a corridor zone longer than any usual
+    // span (see `CORRIDOR_RUN_CHANCE_PCT`).
     let corridor_span = corridor_band.map(|band| {
         let col_pitches = &col_pitches_per_band[band];
         let nseg = col_pitches.len();
@@ -305,6 +371,12 @@ fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Vec<Ro
                     break;
                 }
             }
+            if span_len(0, nseg - 1) >= CORRIDOR_LONG_MIN_CELLS
+                && corridor_run_roll(width, height, col_pitches)
+            {
+                start = 0;
+                end = nseg - 1;
+            }
             (start, end)
         } else {
             (0, nseg - 1)
@@ -323,6 +395,7 @@ fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Vec<Ro
                 w,
                 h: row_pitches[band] - 1,
                 role: RoomRole::Bedroom,
+                nobita: false,
             }
         })
     });
@@ -358,6 +431,7 @@ fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Vec<Ro
                         w,
                         h: row_pitches[b] - 1,
                         role: RoomRole::Bedroom,
+                        nobita: false,
                     },
                 ));
             }
@@ -395,6 +469,7 @@ fn layout(width: usize, height: usize, rng: &mut impl Rng) -> (Vec<Room>, Vec<Ro
                 w: pitch_w - 1,
                 h: pitch_h - 1,
                 role: RoomRole::Bedroom,
+                nobita: false,
             });
         }
     }
@@ -472,7 +547,12 @@ fn block_jitter(rooms: &[Room], members: &[usize]) -> u64 {
 ///   (the small room reads as its closet);
 /// - leftover rooms may become extra kitchens (Issue #54): a floor
 ///   is not limited to one kitchen per water set, and kitchens may
-///   line up consecutively — see `assign_extra_kitchens`.
+///   line up consecutively — see `assign_extra_kitchens`;
+/// - the same consecutive-run treatment applies to the other roles
+///   (Issue #58): leftover bedrooms may convert into a run of
+///   toilets, baths or living rooms, and leftover bedrooms may carry
+///   the Nobita furniture set as decoys — see `assign_role_runs` and
+///   `assign_nobita_fakes`.
 ///
 /// Selection is by area with the geometry hash (`block_jitter`) as
 /// the tie-break: nothing reads position as a signal, blocks can
@@ -618,6 +698,13 @@ fn assign_roles(rooms: &mut [Room], rng: &mut impl Rng) -> BlockReport {
     }
 
     assign_extra_kitchens(rooms, &adj, &in_block);
+    // Issue #58: consecutive runs are not kitchen-only — toilets,
+    // baths and living rooms get the same treatment, and leftover
+    // bedrooms may dress up as fake Nobita's rooms. Both passes only
+    // convert leftover bedrooms outside the blocks, so every block
+    // guarantee above survives untouched.
+    assign_role_runs(rooms, &adj, &in_block);
+    assign_nobita_fakes(rooms, &adj, &in_block);
     let _ = rng; // roles are deterministic given the plan; rng kept for symmetry
     report
 }
@@ -637,6 +724,79 @@ const EXTRA_KITCHEN_PER_MILLE: u64 = 6;
 fn layout_roll(rooms: &[Room], salt: u64) -> u64 {
     let all: Vec<usize> = (0..rooms.len()).collect();
     (block_jitter(rooms, &all) ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15)) % 100
+}
+
+/// splitmix64 finalizer: decorrelates a hash's value from its
+/// inputs' magnitudes. Raw FNV (`block_jitter`) minima lean
+/// measurably against some floor zones when used to SELECT a chain
+/// (Issue #58 measurement: the argmin chain landed in the
+/// bottom-middle ninth at ~0.6x its candidate-pool share), so the
+/// newer selection passes mix the jitter before comparing.
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Find one chain of spare rooms to convert as a consecutive run
+/// (Issues #54/#58): a path of three spare rooms (a middle room
+/// joined to two spare neighbours) when one exists, else an adjacent
+/// spare pair. The chain is the minimum by `block_jitter` — or by
+/// `mix64(block_jitter)` when `mixed_key` is set (Issue #58's passes;
+/// the kitchen pass of Issue #54 keeps the raw key so its pinned
+/// seeds stay bit-identical) — so the choice is deterministic given
+/// the plan, consumes no rng, and carries no positional signal.
+fn find_spare_chain(
+    rooms: &[Room],
+    adj: &[Vec<usize>],
+    spare: impl Fn(&[Room], usize) -> bool,
+    mixed_key: bool,
+) -> Option<Vec<usize>> {
+    let key = |rooms: &[Room], members: &[usize]| {
+        let j = block_jitter(rooms, members);
+        if mixed_key { mix64(j) } else { j }
+    };
+    let mut chains3: Vec<[usize; 3]> = Vec::new();
+    for (mid, neighbours) in adj.iter().enumerate() {
+        if !spare(rooms, mid) {
+            continue;
+        }
+        let ns: Vec<usize> = neighbours
+            .iter()
+            .copied()
+            .filter(|&i| spare(rooms, i))
+            .collect();
+        for x in 0..ns.len() {
+            for y in x + 1..ns.len() {
+                let mut t = [mid, ns[x], ns[y]];
+                t.sort_unstable();
+                chains3.push(t);
+            }
+        }
+    }
+    chains3.sort_unstable();
+    chains3.dedup();
+    if !chains3.is_empty() {
+        return chains3
+            .iter()
+            .min_by_key(|t| key(rooms, t.as_slice()))
+            .map(|t| t.to_vec());
+    }
+    let mut pairs: Vec<[usize; 2]> = Vec::new();
+    for (a, neighbours) in adj.iter().enumerate() {
+        if !spare(rooms, a) {
+            continue;
+        }
+        for &b in neighbours {
+            if b > a && spare(rooms, b) {
+                pairs.push([a, b]);
+            }
+        }
+    }
+    pairs
+        .iter()
+        .min_by_key(|t| key(rooms, t.as_slice()))
+        .map(|t| t.to_vec())
 }
 
 /// Extra kitchens (Issue #54, owner ruling 2026-12-29): a floor may
@@ -663,53 +823,9 @@ fn layout_roll(rooms: &[Room], salt: u64) -> u64 {
 fn assign_extra_kitchens(rooms: &mut [Room], adj: &[Vec<usize>], in_block: &[bool]) {
     let spare = |rooms: &[Room], i: usize| rooms[i].role == RoomRole::Bedroom && !in_block[i];
 
-    // Consecutive run: chains of three (a middle room joined to two
-    // neighbours) first, pairs when no path of three exists.
-    let mut chains3: Vec<[usize; 3]> = Vec::new();
-    for (mid, neighbours) in adj.iter().enumerate() {
-        if !spare(rooms, mid) {
-            continue;
-        }
-        let ns: Vec<usize> = neighbours
-            .iter()
-            .copied()
-            .filter(|&i| spare(rooms, i))
-            .collect();
-        for x in 0..ns.len() {
-            for y in x + 1..ns.len() {
-                let mut t = [mid, ns[x], ns[y]];
-                t.sort_unstable();
-                chains3.push(t);
-            }
-        }
-    }
-    chains3.sort_unstable();
-    chains3.dedup();
     let mut taken: Vec<bool> = vec![false; rooms.len()];
     if layout_roll(rooms, 54) < KITCHEN_RUN_CHANCE_PCT {
-        let run: Option<Vec<usize>> = if !chains3.is_empty() {
-            chains3
-                .iter()
-                .min_by_key(|t| block_jitter(rooms, t.as_slice()))
-                .map(|t| t.to_vec())
-        } else {
-            let mut pairs: Vec<[usize; 2]> = Vec::new();
-            for (a, neighbours) in adj.iter().enumerate() {
-                if !spare(rooms, a) {
-                    continue;
-                }
-                for &b in neighbours {
-                    if b > a && spare(rooms, b) {
-                        pairs.push([a, b]);
-                    }
-                }
-            }
-            pairs
-                .iter()
-                .min_by_key(|t| block_jitter(rooms, t.as_slice()))
-                .map(|t| t.to_vec())
-        };
-        if let Some(run) = run {
+        if let Some(run) = find_spare_chain(rooms, adj, spare, false) {
             for i in run {
                 rooms[i].role = RoomRole::Kitchen;
                 taken[i] = true;
@@ -724,6 +840,92 @@ fn assign_extra_kitchens(rooms: &mut [Room], adj: &[Vec<usize>], in_block: &[boo
             && block_jitter(rooms, &[i]) % 1000 < EXTRA_KITCHEN_PER_MILLE
         {
             rooms[i].role = RoomRole::Kitchen;
+        }
+    }
+}
+
+/// Chance (percent, rolled on the whole-layout hash) that a floor
+/// grows a consecutive run of extra toilets (Issue #58).
+pub const TOILET_RUN_CHANCE_PCT: u64 = 8;
+/// Chance (percent, rolled on the whole-layout hash) that a floor
+/// grows a consecutive run of extra baths (Issue #58).
+pub const BATH_RUN_CHANCE_PCT: u64 = 8;
+/// Chance (percent, rolled on the whole-layout hash) that a floor
+/// grows a consecutive run of extra living rooms (Issue #58).
+pub const LIVING_RUN_CHANCE_PCT: u64 = 6;
+
+/// Same-role runs for the other roles (Issue #58, owner ruling
+/// 2026-12-29): running consecutively is not a kitchen-only trick —
+/// toilets, baths and living rooms may line up too. Each role rolls
+/// its own layout-hash gate and, on a hit, converts one chain of two
+/// or three leftover bedrooms (the `find_spare_chain` mechanism of
+/// Issue #54) to that role. Like the extra kitchens these are
+/// additions outside the blocks: the #47 guarantees (one full water
+/// block, the living continuation, the bedroom + closet pair) are
+/// formed first and never touched, the start/genkan roles are never
+/// converted (only leftover bedrooms are eligible), and every roll
+/// is a geometry hash — no rng consumed, no positional signal.
+/// Staircases are deliberately not part of this pass: clusters of
+/// staircases already exist as the Issue #45 anomaly, and the two
+/// mechanisms must not fight.
+fn assign_role_runs(rooms: &mut [Room], adj: &[Vec<usize>], in_block: &[bool]) {
+    let spare = |rooms: &[Room], i: usize| rooms[i].role == RoomRole::Bedroom && !in_block[i];
+    for (role, salt, chance) in [
+        (RoomRole::Toilet, 581, TOILET_RUN_CHANCE_PCT),
+        (RoomRole::Bath, 582, BATH_RUN_CHANCE_PCT),
+        (RoomRole::Living, 583, LIVING_RUN_CHANCE_PCT),
+    ] {
+        if layout_roll(rooms, salt) >= chance {
+            continue;
+        }
+        if let Some(chain) = find_spare_chain(rooms, adj, spare, true) {
+            for i in chain {
+                rooms[i].role = role;
+            }
+        }
+    }
+}
+
+/// Chance (percent, rolled on the whole-layout hash) that a floor
+/// grows a consecutive cluster of fake Nobita's rooms (Issue #58).
+pub const NOBITA_CLUSTER_CHANCE_PCT: u64 = 10;
+/// Per-room chance (per mille, rolled on the room's own mixed
+/// geometry hash) that a leftover bedroom carries the Nobita
+/// furniture set on its own (Issue #58). A standard floor holds
+/// some twenty spare bedrooms, so even a per-mille rate compounds:
+/// at 25 per mille two floors in three grew a fake — too common
+/// for a decoy. 8 per mille lands at roughly one floor in three
+/// (measured in the tests).
+pub const NOBITA_SOLO_PER_MILLE: u64 = 8;
+
+/// Fake Nobita's rooms (Issue #58): the furniture set that dresses a
+/// bedroom as "Nobita's room" — desk, closet and the green carpet —
+/// is not unique to the real start and goal rooms. Leftover bedrooms
+/// outside the blocks may carry the same set, in a consecutive
+/// cluster on the cluster roll or one room at a time on the solo
+/// roll, so a player who finds a desk, a closet and a green carpet
+/// still cannot tell whether the garagara waits there: the ONLY
+/// distinction of the real goal room is the garagara itself
+/// (Issue #55), and fakes never receive one. Rolled on geometry
+/// hashes like everything in this family — no rng consumed, no
+/// positional signal. The flag only steers furniture and floor
+/// material; roles, doors and blocks are untouched.
+fn assign_nobita_fakes(rooms: &mut [Room], adj: &[Vec<usize>], in_block: &[bool]) {
+    let spare = |rooms: &[Room], i: usize| rooms[i].role == RoomRole::Bedroom && !in_block[i];
+
+    if layout_roll(rooms, 584) < NOBITA_CLUSTER_CHANCE_PCT {
+        if let Some(chain) = find_spare_chain(rooms, adj, spare, true) {
+            for i in chain {
+                rooms[i].nobita = true;
+            }
+        }
+    }
+    for i in 0..rooms.len() {
+        if spare(rooms, i)
+            && !rooms[i].nobita
+            && mix64(block_jitter(rooms, &[i])) % 1000 < NOBITA_SOLO_PER_MILLE
+        {
+            rooms[i].nobita = true;
         }
     }
 }
@@ -2117,7 +2319,7 @@ pub fn generate_maze_full_annotated(
     for r in &rooms {
         for y in r.y..r.y + r.h {
             for x in r.x..r.x + r.w {
-                kinds[y * width + x] = r.role.floor_kind();
+                kinds[y * width + x] = room_floor_kind(r);
             }
         }
     }
@@ -2551,6 +2753,7 @@ fn segment_rooms(
             w,
             h,
             role: RoomRole::Bedroom,
+            nobita: false,
         });
     }
 }
@@ -2671,6 +2874,19 @@ pub fn generate_planned_floor_annotated(
                         break;
                     }
                 }
+                // Corridor run (Issue #58): occasionally the corridor
+                // chains across the whole band instead of stopping
+                // short — a corridor zone longer than usual. Only
+                // where the full span actually reaches the long-run
+                // metric; a short floor's full band is not a run.
+                let seg_widths: Vec<usize> = segs.iter().map(|s| s.1).collect();
+                let full_len = segs[nseg - 1].0 + segs[nseg - 1].1 - segs[0].0;
+                if full_len >= CORRIDOR_LONG_MIN_CELLS
+                    && corridor_run_roll(width, height, &seg_widths)
+                {
+                    start = 0;
+                    end = nseg - 1;
+                }
                 (start, end)
             } else {
                 (0, nseg - 1)
@@ -2681,6 +2897,7 @@ pub fn generate_planned_floor_annotated(
                 w: segs[last].0 + segs[last].1 - segs[first].0,
                 h: band.h,
                 role: RoomRole::Bedroom,
+                nobita: false,
             };
             (bi, segs, first, last, rect)
         });
@@ -2708,6 +2925,7 @@ pub fn generate_planned_floor_annotated(
                     w: segs[l].0 + segs[l].1 - segs[f].0,
                     h: bands[b].h,
                     role: RoomRole::Bedroom,
+                    nobita: false,
                 };
                 return Some((b, segs, f, l, srect));
             }
@@ -2736,6 +2954,7 @@ pub fn generate_planned_floor_annotated(
                             w,
                             h: band.h,
                             role: RoomRole::Bedroom,
+                            nobita: false,
                         });
                     }
                 }
@@ -2754,6 +2973,7 @@ pub fn generate_planned_floor_annotated(
                         w,
                         h: band.h,
                         role: RoomRole::Bedroom,
+                        nobita: false,
                     });
                 }
             }
@@ -2822,7 +3042,7 @@ pub fn generate_planned_floor_annotated(
     for r in &rooms {
         for y in r.y..r.y + r.h {
             for x in r.x..r.x + r.w {
-                kinds[y * width + x] = r.role.floor_kind();
+                kinds[y * width + x] = room_floor_kind(r);
             }
         }
     }
@@ -3046,16 +3266,23 @@ mod tests {
                 let (_, rooms, kinds, _) = generate_maze_full(w, h, &mut rng);
                 let count = |role: RoomRole| rooms.iter().filter(|r| r.role == role).count();
                 assert_eq!(count(RoomRole::Genkan), 1, "seed={seed} {w}x{h}");
-                assert_eq!(count(RoomRole::Living), 1, "seed={seed} {w}x{h}");
+                // Issue #58 adaptation: the living room is no longer
+                // unique — a same-role run may add more living rooms
+                // (the block's living room is still exactly one, see
+                // the block oracles). Before #58 this asserted == 1.
+                assert!(count(RoomRole::Living) >= 1, "seed={seed} {w}x{h}");
                 assert!(count(RoomRole::Toilet) >= 1, "seed={seed} {w}x{h}");
                 assert!(count(RoomRole::Bath) >= 1, "seed={seed} {w}x{h}");
                 assert!(count(RoomRole::Kitchen) >= 1, "seed={seed} {w}x{h}");
                 let genkan = rooms.iter().find(|r| r.role == RoomRole::Genkan).unwrap();
                 assert!(genkan.contains(PLAYER_START.0, PLAYER_START.1));
                 for r in &rooms {
+                    // Issue #58: a Nobita-set bedroom lies on the
+                    // green carpet, not bare tatami — the expected
+                    // kind goes through `room_floor_kind`.
                     assert_eq!(
                         kinds[r.y * w + r.x],
-                        r.role.floor_kind(),
+                        room_floor_kind(r),
                         "floor kind mismatch seed={seed} {w}x{h}"
                     );
                 }
@@ -3256,6 +3483,393 @@ mod tests {
         );
     }
 
+    /// Largest connected cluster of rooms of one role (Issue #58)
+    /// under shared-wall adjacency — `kitchen_cluster_max` generalised.
+    fn role_cluster_max(rooms: &[Room], role: RoomRole) -> usize {
+        let adj = room_adjacency(rooms);
+        let mut seen = vec![false; rooms.len()];
+        let mut best = 0;
+        for i in 0..rooms.len() {
+            if rooms[i].role != role || seen[i] {
+                continue;
+            }
+            let mut stack = vec![i];
+            seen[i] = true;
+            let mut size = 0;
+            while let Some(n) = stack.pop() {
+                size += 1;
+                for &j in &adj[n] {
+                    if rooms[j].role == role && !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+            best = best.max(size);
+        }
+        best
+    }
+
+    /// Largest cluster of `role` rooms that includes at least one
+    /// room outside every block (Issue #58): the signature of a
+    /// same-role run, as opposed to the block's own rooms (a water
+    /// block holds one room of each water role, so a same-role
+    /// cluster of 2+ reaching outside the blocks is a run — possibly
+    /// grown by touching a block room of the same role).
+    fn run_cluster_max(rooms: &[Room], blocks: &BlockReport, role: RoomRole) -> usize {
+        let in_block: Vec<usize> = blocks
+            .blocks
+            .iter()
+            .flat_map(|b| b.members.clone())
+            .collect();
+        let adj = room_adjacency(rooms);
+        let mut seen = vec![false; rooms.len()];
+        let mut best = 0;
+        for i in 0..rooms.len() {
+            if rooms[i].role != role || seen[i] {
+                continue;
+            }
+            let mut stack = vec![i];
+            seen[i] = true;
+            let mut members = Vec::new();
+            while let Some(n) = stack.pop() {
+                members.push(n);
+                for &j in &adj[n] {
+                    if rooms[j].role == role && !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+            if members.iter().any(|m| !in_block.contains(m)) {
+                best = best.max(members.len());
+            }
+        }
+        best
+    }
+
+    /// Issue #58 pinned encounters at 31x25 (layout path): seed 15
+    /// grows a run of three toilets, seed 52 a run of three baths,
+    /// seed 7 a run of three living rooms (the block living room
+    /// plus a converted pair, or a converted chain — either way
+    /// three living rooms share walls), and seed 1 dresses a
+    /// consecutive cluster of fake Nobita's rooms.
+    #[test]
+    fn role_runs_pinned_seeds() {
+        let mut rng = StdRng::seed_from_u64(15);
+        let (_, rooms, _, _, _, blocks) = generate_maze_full_annotated(31, 25, &mut rng);
+        assert_eq!(
+            run_cluster_max(&rooms, &blocks, RoomRole::Toilet),
+            3,
+            "seed 15 toilet run"
+        );
+
+        let mut rng = StdRng::seed_from_u64(52);
+        let (_, rooms, _, _, _, blocks) = generate_maze_full_annotated(31, 25, &mut rng);
+        assert_eq!(
+            run_cluster_max(&rooms, &blocks, RoomRole::Bath),
+            3,
+            "seed 52 bath run"
+        );
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let (_, rooms) = generate_maze(31, 25, &mut rng);
+        assert_eq!(
+            role_cluster_max(&rooms, RoomRole::Living),
+            3,
+            "seed 7 living run"
+        );
+
+        let mut rng = StdRng::seed_from_u64(1);
+        let (_, rooms) = generate_maze(31, 25, &mut rng);
+        let adj = room_adjacency(&rooms);
+        let nobita_cluster = (0..rooms.len())
+            .filter(|&i| rooms[i].nobita)
+            .map(|i| 1 + adj[i].iter().filter(|&&j| rooms[j].nobita).count())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            nobita_cluster >= 2,
+            "seed 1 has no consecutive fake Nobita cluster"
+        );
+    }
+
+    /// Issue #58 distribution: same-role runs happen for every role
+    /// but stay occasional — ordinary floors (no run of a given role)
+    /// remain the large majority. Measured over seeds 0..200 at
+    /// 31x25: toilet runs 8.5%, bath runs 5%, living runs 5.5%.
+    #[test]
+    fn role_run_rates_stay_occasional() {
+        let (mut toilet, mut bath, mut living) = (0usize, 0usize, 0usize);
+        let n = 200u64;
+        for seed in 0..n {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, rooms, _, _, _, blocks) = generate_maze_full_annotated(31, 25, &mut rng);
+            if run_cluster_max(&rooms, &blocks, RoomRole::Toilet) >= 2 {
+                toilet += 1;
+            }
+            if run_cluster_max(&rooms, &blocks, RoomRole::Bath) >= 2 {
+                bath += 1;
+            }
+            if role_cluster_max(&rooms, RoomRole::Living) >= 2 {
+                living += 1;
+            }
+        }
+        let f = |c: usize| c as f64 / n as f64;
+        assert!(
+            (0.04..=0.14).contains(&f(toilet)),
+            "toilet run share {:.2}",
+            f(toilet)
+        );
+        assert!(
+            (0.02..=0.10).contains(&f(bath)),
+            "bath run share {:.2}",
+            f(bath)
+        );
+        assert!(
+            (0.02..=0.11).contains(&f(living)),
+            "living run share {:.2}",
+            f(living)
+        );
+    }
+
+    /// Issue #58 position independence (Issue #45 principle): the
+    /// rooms converted by role runs spread over the whole floor; no
+    /// ninth of the floor is starved or dominant.
+    #[test]
+    fn role_run_positions_spread_over_the_floor() {
+        let (w, h) = (121usize, 91usize);
+        let mut zones = [0usize; 9];
+        let mut total = 0usize;
+        // Runs are per-floor events, so samples accumulate slowly
+        // (about three run rooms per four floors even at this size);
+        // the sweep is wider than the kitchen one for that reason.
+        // Measured on this seed set: 225 run rooms, zone shares
+        // 6.7%..16% — the raw-jitter chain selection of the first
+        // #58 draft leaned to 0% in the bottom-middle ninth, which
+        // is why the run passes select by the mixed key (see
+        // `find_spare_chain`).
+        for seed in 0..300u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, rooms, _, _, _, blocks) = generate_maze_full_annotated(w, h, &mut rng);
+            let in_block: Vec<usize> = blocks
+                .blocks
+                .iter()
+                .flat_map(|b| b.members.clone())
+                .collect();
+            let adj = room_adjacency(&rooms);
+            // Members of out-of-block same-role clusters (runs) of
+            // the three converted roles.
+            let mut counted = vec![false; rooms.len()];
+            for i in 0..rooms.len() {
+                if counted[i] || in_block.contains(&i) {
+                    continue;
+                }
+                let role = rooms[i].role;
+                if !matches!(role, RoomRole::Toilet | RoomRole::Bath | RoomRole::Living) {
+                    continue;
+                }
+                let mut stack = vec![i];
+                let mut members = vec![i];
+                counted[i] = true;
+                while let Some(n) = stack.pop() {
+                    for &j in &adj[n] {
+                        if rooms[j].role == role && !counted[j] && !in_block.contains(&j) {
+                            counted[j] = true;
+                            stack.push(j);
+                            members.push(j);
+                        }
+                    }
+                }
+                if members.len() >= 2 {
+                    for &m in &members {
+                        let r = &rooms[m];
+                        zones[((r.y + r.h / 2) * 3 / h) * 3 + (r.x + r.w / 2) * 3 / w] += 1;
+                        total += 1;
+                    }
+                }
+            }
+        }
+        assert!(total >= 150, "too few run rooms sampled: {total}");
+        for (zone, &count) in zones.iter().enumerate() {
+            let share = count as f64 / total as f64;
+            assert!(
+                (0.04..=0.22).contains(&share),
+                "zone {zone} holds {share:.2} of run rooms (zones: {zones:?})"
+            );
+        }
+    }
+
+    /// Issue #58: corridor runs. The main corridor occasionally spans
+    /// its whole band (rect from x=1 to the band's far edge) — the
+    /// structural signature of the run — and such a span always
+    /// reaches the long-corridor metric. Measured over seeds 0..200
+    /// at 31x25: full-band on 5.5% of layout-path floors and 11.2%
+    /// of planned floors (the two paths hash different segment
+    /// geometry, so their realised rates differ around the 8% gate).
+    /// Pinned: layout seed 35, planned seed 2 floor 2.
+    #[test]
+    fn corridor_runs_are_long_and_occasional() {
+        let full_band = |c: &Room, w: usize| c.x == 1 && c.x + c.w == w - 1;
+        // A full-band span has an independent geometric identity: it
+        // covers every interior column, so its length is exactly
+        // width - 2 — asserted directly instead of re-checking the
+        // generator's own length gate against its own constant.
+        let mut rng = StdRng::seed_from_u64(35);
+        let (_, _, _, corridors, _, _) = generate_maze_full_annotated(31, 25, &mut rng);
+        assert!(
+            full_band(&corridors[0], 31),
+            "seed 35 main corridor is not a full-band run: {:?}",
+            corridors[0]
+        );
+        assert_eq!(corridors[0].w, 31 - 2);
+        assert!(corridors[0].w >= CORRIDOR_LONG_MIN_CELLS);
+
+        let mut hits = 0usize;
+        let n = 200u64;
+        for seed in 0..n {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, _, _, corridors, _, _) = generate_maze_full_annotated(31, 25, &mut rng);
+            if full_band(&corridors[0], 31) {
+                assert_eq!(corridors[0].w, 31 - 2);
+                hits += 1;
+            }
+        }
+        let share = hits as f64 / n as f64;
+        assert!(
+            (0.02..=0.11).contains(&share),
+            "layout corridor run share {share:.2}"
+        );
+
+        // Planned path (the game's floors): the pinned generation
+        // runs on its own fresh stream (seed 2, floors in order), so
+        // it does not depend on the sweep below leaving the rng in
+        // any particular state.
+        let mut rng = StdRng::seed_from_u64(2);
+        let plan = WorldPlan::new(31, 25, 3, &mut rng);
+        let mut planned_hit = false;
+        for floor in 0..3 {
+            let (_, _, _, corridors, _, _) = generate_planned_floor_annotated(
+                31,
+                25,
+                &plan.bands,
+                &plan.shafts_for_floor(floor),
+                &mut rng,
+            );
+            if floor == 2 {
+                planned_hit = full_band(&corridors[0], 31);
+                assert_eq!(corridors[0].w, 31 - 2);
+            }
+        }
+        assert!(planned_hit, "planned seed 2 floor 2 corridor is not a run");
+
+        let (mut floors, mut planned_hits) = (0usize, 0usize);
+        for seed in 0..200u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let plan = WorldPlan::new(31, 25, 3, &mut rng);
+            for floor in 0..3 {
+                let (_, _, _, corridors, _, _) = generate_planned_floor_annotated(
+                    31,
+                    25,
+                    &plan.bands,
+                    &plan.shafts_for_floor(floor),
+                    &mut rng,
+                );
+                floors += 1;
+                if full_band(&corridors[0], 31) {
+                    planned_hits += 1;
+                }
+            }
+        }
+        let share = planned_hits as f64 / floors as f64;
+        assert!(
+            (0.06..=0.17).contains(&share),
+            "planned corridor run share {share:.2}"
+        );
+    }
+
+    /// Issue #58: fake Nobita's rooms exist on a minority of floors,
+    /// sometimes in consecutive clusters, always as spare bedrooms
+    /// outside every block, and always lying on the green carpet.
+    /// Measured over seeds 0..200 at 31x25: floors with a fake
+    /// 42%, floors with a consecutive cluster 10.5%.
+    #[test]
+    fn nobita_fakes_exist_cluster_and_lie_on_carpet() {
+        let (mut any, mut clustered) = (0usize, 0usize);
+        let n = 200u64;
+        for seed in 0..n {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, rooms, kinds, _, _, blocks) = generate_maze_full_annotated(31, 25, &mut rng);
+            let in_block: Vec<usize> = blocks
+                .blocks
+                .iter()
+                .flat_map(|b| b.members.clone())
+                .collect();
+            let adj = room_adjacency(&rooms);
+            let mut has = false;
+            let mut has_cluster = false;
+            for (i, r) in rooms.iter().enumerate() {
+                if !r.nobita {
+                    continue;
+                }
+                has = true;
+                assert_eq!(r.role, RoomRole::Bedroom, "seed={seed}");
+                assert!(!in_block.contains(&i), "fake joined a block seed={seed}");
+                assert_eq!(
+                    kinds[r.y * 31 + r.x],
+                    FloorKind::Carpet,
+                    "fake not on carpet seed={seed}"
+                );
+                if adj[i].iter().any(|&j| rooms[j].nobita) {
+                    has_cluster = true;
+                }
+            }
+            any += has as usize;
+            clustered += has_cluster as usize;
+        }
+        let f = |c: usize| c as f64 / n as f64;
+        assert!(
+            (0.30..=0.55).contains(&f(any)),
+            "fake-Nobita floor share {:.2}",
+            f(any)
+        );
+        assert!(
+            (0.05..=0.18).contains(&f(clustered)),
+            "fake-Nobita cluster share {:.2}",
+            f(clustered)
+        );
+    }
+
+    /// Issue #58 position independence (Issue #45 principle): fake
+    /// Nobita rooms — cluster and solo alike — spread over the
+    /// whole floor; no ninth of the floor is starved or dominant.
+    /// Measured over seeds 0..40 at 121x91: 147 fakes, zone shares
+    /// 6%..16%.
+    #[test]
+    fn nobita_positions_spread_over_the_floor() {
+        let (w, h) = (121usize, 91usize);
+        let mut zones = [0usize; 9];
+        let mut total = 0usize;
+        for seed in 0..40u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, rooms, _, _, _, _) = generate_maze_full_annotated(w, h, &mut rng);
+            for r in &rooms {
+                if r.nobita {
+                    zones[((r.y + r.h / 2) * 3 / h) * 3 + (r.x + r.w / 2) * 3 / w] += 1;
+                    total += 1;
+                }
+            }
+        }
+        assert!(total >= 100, "too few fakes sampled: {total}");
+        for (zone, &count) in zones.iter().enumerate() {
+            let share = count as f64 / total as f64;
+            assert!(
+                (0.03..=0.25).contains(&share),
+                "zone {zone} holds {share:.2} of fakes (zones: {zones:?})"
+            );
+        }
+    }
+
     /// Door type is a function of the role pair, symmetric by construction.
     #[test]
     fn door_type_follows_role_pair() {
@@ -3265,6 +3879,7 @@ mod tests {
             w: 3,
             h: 2,
             role,
+            nobita: false,
         };
         let rooms = vec![
             mk(RoomRole::Genkan),
@@ -3756,8 +4371,14 @@ mod tests {
             (0.022..=0.052).contains(&(dz as f64 / 1000.0)),
             "door zone rate {dz}/1000"
         );
+        // Issue #58 adaptation: the window-run rate fell to 26/1000.
+        // The role runs convert some bedrooms to toilets/baths —
+        // window-ineligible roles — so on those floors fewer
+        // window-eligible pairs remain and marginal runs no longer
+        // reach the minimum length. The anomaly mechanism itself is
+        // unchanged; the band is re-measured around the new value.
         assert!(
-            (0.028..=0.062).contains(&(wr as f64 / 1000.0)),
+            (0.014..=0.040).contains(&(wr as f64 / 1000.0)),
             "window run rate {wr}/1000"
         );
         assert!(
@@ -4051,10 +4672,41 @@ mod tests {
                 // beyond the water sets are legitimate and sit outside
                 // the blocks by design (each water block still holds
                 // exactly one kitchen, asserted above).
+                // Issue #58 extends the exemption to baths and
+                // toilets, but only as members of a same-role run: an
+                // out-of-block bath/toilet must sit in a connected
+                // cluster of at least two rooms of its own role (the
+                // converted chain, possibly grown by touching a block
+                // room of the same role). A lone scattered bath or
+                // toilet is still a failure — which also makes this
+                // oracle assert that the no-triple fallback in
+                // `assign_roles` (whose scattered bath/toilet would
+                // be out-of-block singletons) stays unreachable at
+                // the tested sizes.
+                let adj = room_adjacency(&rooms);
+                let run_cluster = |start: usize| -> usize {
+                    let role = rooms[start].role;
+                    let mut seen = vec![false; rooms.len()];
+                    let mut stack = vec![start];
+                    seen[start] = true;
+                    let mut size = 0;
+                    while let Some(n) = stack.pop() {
+                        size += 1;
+                        for &j in &adj[n] {
+                            if rooms[j].role == role && !seen[j] {
+                                seen[j] = true;
+                                stack.push(j);
+                            }
+                        }
+                    }
+                    size
+                };
                 for (i, r) in rooms.iter().enumerate() {
-                    if matches!(r.role, RoomRole::Bath | RoomRole::Toilet) {
+                    if matches!(r.role, RoomRole::Bath | RoomRole::Toilet)
+                        && !in_water_block.contains(&i)
+                    {
                         assert!(
-                            in_water_block.contains(&i),
+                            run_cluster(i) >= 2,
                             "scattered water room {i} seed={seed} {w}x{h}"
                         );
                     }
@@ -4080,10 +4732,16 @@ mod tests {
                 if let Some(bl) = blocks.of_kind(BlockKind::Living) {
                     living_seen += 1;
                     assert_eq!(bl.members.len(), 2, "seed={seed} {w}x{h}");
-                    let living = rooms
+                    // Issue #58 adaptation: a floor may hold extra
+                    // living rooms (same-role runs), so the block's
+                    // living room is identified among the members, not
+                    // as the first living room on the floor.
+                    let living = bl
+                        .members
                         .iter()
-                        .position(|r| r.role == RoomRole::Living)
-                        .unwrap();
+                        .copied()
+                        .find(|&i| rooms[i].role == RoomRole::Living)
+                        .expect("living block holds a living room");
                     assert!(bl.members.contains(&living), "seed={seed} {w}x{h}");
                     let cont = bl.members.iter().copied().find(|&i| i != living).unwrap();
                     assert_eq!(rooms[cont].role, RoomRole::Bedroom, "seed={seed} {w}x{h}");
