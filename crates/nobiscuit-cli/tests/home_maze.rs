@@ -1626,13 +1626,18 @@ fn biscuit_totals_taper_with_world_size() {
     // rises by 4; the other tiers coincide. (The intermediate #47
     // values moved once more when the block tie-break hash was
     // widened to the full 64 bits in review.)
+    // Re-measured again for Issue #54: extra kitchens change which
+    // openings may become windows (kitchens never open through a
+    // window), shifting the stream slightly — against the #47
+    // values, spins=11 rises by 1 and spins=16 drops by 1; the other
+    // tiers coincide.
     let tiers: [(u32, usize, usize); 6] = [
         (1, 5, 5),
         (3, 85, 74),
         (5, 200, 188),
         (8, 600, 624),
-        (11, 1600, 1714),
-        (16, 3700, 4043),
+        (11, 1600, 1715),
+        (16, 3700, 4042),
     ];
     let mut densities: Vec<f64> = Vec::new();
     for (spins, guideline, exact) in tiers {

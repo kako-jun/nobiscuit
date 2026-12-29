@@ -469,7 +469,10 @@ fn block_jitter(rooms: &[Room], members: &[usize]) -> u64 {
 ///   falls back to the old scattered-by-area assignment and forms
 ///   no block;
 /// - a bedroom plus a small adjacent room forms the bedroom block
-///   (the small room reads as its closet).
+///   (the small room reads as its closet);
+/// - leftover rooms may become extra kitchens (Issue #54): a floor
+///   is not limited to one kitchen per water set, and kitchens may
+///   line up consecutively — see `assign_extra_kitchens`.
 ///
 /// Selection is by area with the geometry hash (`block_jitter`) as
 /// the tie-break: nothing reads position as a signal, blocks can
@@ -613,8 +616,116 @@ fn assign_roles(rooms: &mut [Room], rng: &mut impl Rng) -> BlockReport {
             members: vec![a, b],
         });
     }
+
+    assign_extra_kitchens(rooms, &adj, &in_block);
     let _ = rng; // roles are deterministic given the plan; rng kept for symmetry
     report
+}
+
+/// Chance (percent, rolled on the whole-layout hash) that a floor
+/// grows a consecutive run of extra kitchens (Issue #54).
+const KITCHEN_RUN_CHANCE_PCT: u64 = 10;
+/// Per-room chance (per mille, rolled on the room's own geometry
+/// hash) that a leftover room becomes a solo extra kitchen
+/// (Issue #54).
+const EXTRA_KITCHEN_PER_MILLE: u64 = 6;
+
+/// A position-independent roll in `0..100` for role assignment
+/// (Issue #54): the geometry hash of the whole layout, salted. Like
+/// `block_jitter` it reads no position as a signal and consumes no
+/// rng, so extra kitchens never shift downstream generation pins.
+fn layout_roll(rooms: &[Room], salt: u64) -> u64 {
+    let all: Vec<usize> = (0..rooms.len()).collect();
+    (block_jitter(rooms, &all) ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15)) % 100
+}
+
+/// Extra kitchens (Issue #54, owner ruling 2026-12-29): a floor may
+/// hold more kitchens than its water sets provide, and kitchens may
+/// line up consecutively. The water-block kitchen stays the anchor —
+/// these extras are independent of the water sets and may sit inside
+/// or outside a block's neighbourhood (they never join a block
+/// themselves). Two shapes, both rolled on geometry hashes so the
+/// placement is reproducible and position-independent (Issue #45
+/// principle: a bias must not be tied to a place):
+///
+/// - a consecutive run: with `KITCHEN_RUN_CHANCE_PCT` percent, one
+///   chain of two or three leftover rooms (paths of
+///   three preferred when they exist) all become kitchens;
+/// - solo extras: every remaining leftover room independently
+///   becomes a kitchen with `EXTRA_KITCHEN_PER_MILLE` per mille, so
+///   the count grows with floor size while ordinary single-kitchen
+///   floors stay common on small floors.
+///
+/// A kitchen next to a kitchen takes the kitchen door by the
+/// role-pair rule (`door_for`: kitchen on either side, no toilet /
+/// bath / genkan involved, yields the kitchen door tile, symmetric),
+/// and the kitchen floor material (wood) as usual.
+fn assign_extra_kitchens(rooms: &mut [Room], adj: &[Vec<usize>], in_block: &[bool]) {
+    let spare = |rooms: &[Room], i: usize| rooms[i].role == RoomRole::Bedroom && !in_block[i];
+
+    // Consecutive run: chains of three (a middle room joined to two
+    // neighbours) first, pairs when no path of three exists.
+    let mut chains3: Vec<[usize; 3]> = Vec::new();
+    for (mid, neighbours) in adj.iter().enumerate() {
+        if !spare(rooms, mid) {
+            continue;
+        }
+        let ns: Vec<usize> = neighbours
+            .iter()
+            .copied()
+            .filter(|&i| spare(rooms, i))
+            .collect();
+        for x in 0..ns.len() {
+            for y in x + 1..ns.len() {
+                let mut t = [mid, ns[x], ns[y]];
+                t.sort_unstable();
+                chains3.push(t);
+            }
+        }
+    }
+    chains3.sort_unstable();
+    chains3.dedup();
+    let mut taken: Vec<bool> = vec![false; rooms.len()];
+    if layout_roll(rooms, 54) < KITCHEN_RUN_CHANCE_PCT {
+        let run: Option<Vec<usize>> = if !chains3.is_empty() {
+            chains3
+                .iter()
+                .min_by_key(|t| block_jitter(rooms, t.as_slice()))
+                .map(|t| t.to_vec())
+        } else {
+            let mut pairs: Vec<[usize; 2]> = Vec::new();
+            for (a, neighbours) in adj.iter().enumerate() {
+                if !spare(rooms, a) {
+                    continue;
+                }
+                for &b in neighbours {
+                    if b > a && spare(rooms, b) {
+                        pairs.push([a, b]);
+                    }
+                }
+            }
+            pairs
+                .iter()
+                .min_by_key(|t| block_jitter(rooms, t.as_slice()))
+                .map(|t| t.to_vec())
+        };
+        if let Some(run) = run {
+            for i in run {
+                rooms[i].role = RoomRole::Kitchen;
+                taken[i] = true;
+            }
+        }
+    }
+
+    // Solo extras: an independent hash roll per leftover room.
+    for i in 0..rooms.len() {
+        if spare(rooms, i)
+            && !taken[i]
+            && block_jitter(rooms, &[i]) % 1000 < EXTRA_KITCHEN_PER_MILLE
+        {
+            rooms[i].role = RoomRole::Kitchen;
+        }
+    }
 }
 
 /// A connection belongs to a pair of regions, not to each wall cell.
@@ -3111,6 +3222,199 @@ mod tests {
         }
     }
 
+    /// Largest connected cluster of kitchen rooms (Issue #54) under
+    /// shared-wall adjacency.
+    fn kitchen_cluster_max(rooms: &[Room]) -> usize {
+        let adj = room_adjacency(rooms);
+        let mut seen = vec![false; rooms.len()];
+        let mut best = 0;
+        for i in 0..rooms.len() {
+            if rooms[i].role != RoomRole::Kitchen || seen[i] {
+                continue;
+            }
+            let mut stack = vec![i];
+            seen[i] = true;
+            let mut size = 0;
+            while let Some(n) = stack.pop() {
+                size += 1;
+                for &j in &adj[n] {
+                    if rooms[j].role == RoomRole::Kitchen && !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+            best = best.max(size);
+        }
+        best
+    }
+
+    fn kitchen_count(rooms: &[Room]) -> usize {
+        rooms.iter().filter(|r| r.role == RoomRole::Kitchen).count()
+    }
+
+    /// Issue #54 pinned encounters at 31x25: seed 0 grows a connected
+    /// cluster of four kitchens (the water-block kitchen plus a run of
+    /// three extras chained onto it); seed 5 holds two kitchens that
+    /// are not adjacent (solo extras / separate sets, no run).
+    #[test]
+    fn multiple_kitchens_pinned_seeds() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let (_, rooms) = generate_maze(31, 25, &mut rng);
+        assert_eq!(kitchen_count(&rooms), 4, "seed 0 kitchen rooms");
+        assert_eq!(
+            kitchen_cluster_max(&rooms),
+            4,
+            "seed 0 kitchens form one connected run"
+        );
+
+        let mut rng = StdRng::seed_from_u64(5);
+        let (_, rooms) = generate_maze(31, 25, &mut rng);
+        assert_eq!(kitchen_count(&rooms), 2, "seed 5 kitchen rooms");
+        assert_eq!(
+            kitchen_cluster_max(&rooms),
+            1,
+            "seed 5 kitchens are not adjacent"
+        );
+    }
+
+    /// Issue #54 distribution: multiple kitchens happen, consecutive
+    /// runs happen, but ordinary single-kitchen floors stay the most
+    /// common outcome at the standard size (measured over seeds
+    /// 0..200 at 31x25: single 72.5%, multiple 27.5%, runs 15%).
+    #[test]
+    fn kitchen_count_distribution_stays_house_like() {
+        let (mut single, mut multi, mut runs) = (0usize, 0usize, 0usize);
+        let n = 200u64;
+        for seed in 0..n {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, rooms) = generate_maze(31, 25, &mut rng);
+            match kitchen_count(&rooms) {
+                1 => single += 1,
+                k if k >= 2 => multi += 1,
+                _ => panic!("seed {seed}: floor without a kitchen"),
+            }
+            if kitchen_cluster_max(&rooms) >= 2 {
+                runs += 1;
+            }
+        }
+        let f = |c: usize| c as f64 / n as f64;
+        assert!(
+            (0.55..=0.90).contains(&f(single)),
+            "single-kitchen share {:.2} (single={single} multi={multi} runs={runs})",
+            f(single)
+        );
+        assert!(
+            (0.10..=0.45).contains(&f(multi)),
+            "multi-kitchen share {:.2}",
+            f(multi)
+        );
+        assert!(
+            (0.05..=0.30).contains(&f(runs)),
+            "kitchen-run share {:.2}",
+            f(runs)
+        );
+
+        // Small floors stay almost always single-kitchen (measured
+        // 91.5% over the same seeds at 25x19).
+        let mut single_small = 0usize;
+        for seed in 0..n {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, rooms) = generate_maze(25, 19, &mut rng);
+            if kitchen_count(&rooms) == 1 {
+                single_small += 1;
+            }
+        }
+        assert!(
+            f(single_small) >= 0.80,
+            "25x19 single-kitchen share {:.2}",
+            f(single_small)
+        );
+    }
+
+    /// Issue #54 position independence (Issue #45 principle): extra
+    /// kitchens — kitchens outside every water block — spread over
+    /// the whole floor; no ninth of the floor is starved or dominant.
+    #[test]
+    fn extra_kitchen_positions_spread_over_the_floor() {
+        let (w, h) = (121usize, 91usize);
+        let mut zones = [0usize; 9];
+        let mut total = 0usize;
+        for seed in 0..40u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (_, rooms, _, _, _, blocks) = generate_maze_full_annotated(w, h, &mut rng);
+            let water: Vec<usize> = blocks
+                .all_of_kind(BlockKind::Water)
+                .iter()
+                .flat_map(|b| b.members.clone())
+                .collect();
+            for (i, r) in rooms.iter().enumerate() {
+                if r.role == RoomRole::Kitchen && !water.contains(&i) {
+                    let cx = r.x + r.w / 2;
+                    let cy = r.y + r.h / 2;
+                    zones[(cy * 3 / h) * 3 + (cx * 3 / w)] += 1;
+                    total += 1;
+                }
+            }
+        }
+        assert!(total >= 60, "too few extra kitchens sampled: {total}");
+        for (zone, &count) in zones.iter().enumerate() {
+            let share = count as f64 / total as f64;
+            assert!(
+                (0.03..=0.25).contains(&share),
+                "zone {zone} holds {share:.2} of extra kitchens (zones: {zones:?})"
+            );
+        }
+    }
+
+    /// Issue #54: extra kitchens never join a block. Every kitchen
+    /// outside the water blocks must be a member of NO block at all
+    /// (living and bedroom blocks keep their own members' roles).
+    #[test]
+    fn extra_kitchens_are_never_block_members() {
+        for seed in 0..40u64 {
+            for &(w, h) in &[(31usize, 25usize), (61, 45)] {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let (_, rooms, _, _, _, blocks) = generate_maze_full_annotated(w, h, &mut rng);
+                let water: Vec<usize> = blocks
+                    .all_of_kind(BlockKind::Water)
+                    .iter()
+                    .flat_map(|b| b.members.clone())
+                    .collect();
+                for (i, r) in rooms.iter().enumerate() {
+                    if r.role == RoomRole::Kitchen && !water.contains(&i) {
+                        assert!(
+                            !blocks.blocks.iter().any(|b| b.members.contains(&i)),
+                            "extra kitchen {i} joined a block seed={seed} {w}x{h}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue #54: the run gate itself (the whole-layout hash roll)
+    /// fires at roughly its named rate, independently of the clusters
+    /// that solo extras and water-kitchen adjacency also produce.
+    /// Measured over seeds 0..200 at 31x25: 25 hits (12.5%).
+    #[test]
+    fn kitchen_run_gate_fires_at_its_named_rate() {
+        let mut hits = 0usize;
+        let n = 200u64;
+        for seed in 0..n {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (rooms, _) = layout(31, 25, &mut rng);
+            if layout_roll(&rooms, 54) < KITCHEN_RUN_CHANCE_PCT {
+                hits += 1;
+            }
+        }
+        let share = hits as f64 / n as f64;
+        assert!(
+            (0.05..=0.20).contains(&share),
+            "run gate share {share:.3} (hits={hits}/{n})"
+        );
+    }
+
     /// Door type is a function of the role pair, symmetric by construction.
     #[test]
     fn door_type_follows_role_pair() {
@@ -3134,6 +3438,11 @@ mod tests {
         assert_eq!(door_for(&rooms, None, 4, 3), TILE_DOOR_TOILET);
         assert_eq!(door_for(&rooms, None, 2, 4), TILE_DOOR_KITCHEN);
         assert_eq!(door_for(&rooms, None, 1, 4), TILE_DOOR_FUSUMA);
+        // Kitchen<->kitchen (Issue #54: kitchens may be multiple and
+        // consecutive) takes the kitchen door from both sides.
+        let two_kitchens = vec![mk(RoomRole::Kitchen), mk(RoomRole::Kitchen)];
+        assert_eq!(door_for(&two_kitchens, None, 0, 1), TILE_DOOR_KITCHEN);
+        assert_eq!(door_for(&two_kitchens, None, 1, 0), TILE_DOOR_KITCHEN);
         // Corridor-facing doors: the corridor contributes no role, so the
         // room side alone decides (region id rooms.len() is the corridor).
         let hall = rooms.len();
@@ -3897,12 +4206,13 @@ mod tests {
                     }
                     in_water_block.extend(&bl.members);
                 }
-                // Every water room belongs to a water block.
+                // Every bath / toilet belongs to a water block.
+                // Kitchens are exempt since Issue #54: extra kitchens
+                // beyond the water sets are legitimate and sit outside
+                // the blocks by design (each water block still holds
+                // exactly one kitchen, asserted above).
                 for (i, r) in rooms.iter().enumerate() {
-                    if matches!(
-                        r.role,
-                        RoomRole::Kitchen | RoomRole::Bath | RoomRole::Toilet
-                    ) {
+                    if matches!(r.role, RoomRole::Bath | RoomRole::Toilet) {
                         assert!(
                             in_water_block.contains(&i),
                             "scattered water room {i} seed={seed} {w}x{h}"

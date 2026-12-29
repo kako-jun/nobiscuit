@@ -7,6 +7,20 @@ All notable changes to nobiscuit are documented in this file. The format is base
 ## [Unreleased]
 
 ### Changed
+- Kitchens are no longer unique per floor (#54): beyond the water
+  sets, leftover rooms may become extra kitchens — solo extras at
+  6 per mille per room, and on a 10% layout-hash roll one consecutive run of
+  two or three adjacent kitchens — rolled on geometry hashes, so
+  the placement is reproducible and position-independent and no rng
+  is consumed. Ordinary single-kitchen floors stay the majority at
+  the standard size (measured 72.5% of seeds 0..200 at 31x25;
+  multiple kitchens 27.5%, consecutive runs 15%). A kitchen next to
+  a kitchen takes the kitchen door by the role-pair rule, symmetric
+  from both sides. The water-block oracle now exempts kitchens from
+  its "every water room is in a block" clause (baths and toilets
+  are still always blocked); seed-42 biscuit totals shift by +1
+  (spins=11) / -1 (spins=16) because kitchens never open through a
+  window.
 - Textures reproduced from the anime Nobi house interiors (#10):
   the procedural textures were refined per surface instead of
   switching to image files — at this renderer's half-block
