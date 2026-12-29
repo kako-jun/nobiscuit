@@ -314,6 +314,9 @@ fn main() {
         match state.phase {
             GamePhase::GaragaraStart { spins, shake_timer } => {
                 ui::render_garagara_screen(&mut fb, spins, shake_timer);
+                if is_comic {
+                    comic::whiten_text(&mut fb);
+                }
             }
             GamePhase::Playing => {
                 match state.ending_phase {
@@ -446,9 +449,8 @@ fn main() {
                             );
                         }
 
-                        // HUD: hunger bar + render mode badge (always visible) + floor indicator (with minimap)
+                        // HUD: hunger bar (always visible) + floor indicator (only with minimap)
                         ui::render_hunger_bar(&mut fb, state.hunger, is_comic);
-                        ui::render_mode_indicator(&mut fb, render_mode.label(), is_comic);
                         if state.show_minimap {
                             ui::render_floor_indicator(
                                 &mut fb,

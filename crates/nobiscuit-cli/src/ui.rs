@@ -13,8 +13,8 @@ pub const GARAGARA_PROMPT_SPIN: &str = "Any key to spin";
 pub const GARAGARA_PROMPT_START: &str = "Enter to start";
 
 /// Render hunger bar at top-left of framebuffer.
-/// When hunger is critically low (<= 0.3), a `!` warning glyph is drawn beside
-/// the bar so the warning remains legible by shape in comic (monochrome) mode.
+/// In comic mode, critically low hunger (<= 0.3) adds a `!` beside the bar so
+/// the warning stays legible by shape without colour.
 pub fn render_hunger_bar(fb: &mut Framebuffer, hunger: f64, comic: bool) {
     let x0 = BAR_MARGIN;
     let y0 = BAR_MARGIN;
@@ -78,51 +78,16 @@ pub fn render_hunger_bar(fb: &mut Framebuffer, hunger: f64, comic: bool) {
         fb.set_pixel(x0 + BAR_WIDTH - 1, y, border);
     }
 
-    // Low-hunger shape indicator (`!`) beside the bar
-    if hunger <= 0.3 {
+    // Low-hunger shape indicator (`!`) beside the bar. Comic mode only:
+    // colour mode already turns the bar red.
+    if comic && hunger <= 0.3 {
         let warn_x = x0 + BAR_WIDTH + 2;
-        let warn_color = if comic {
-            Color::rgb(255, 255, 255)
-        } else {
-            Color::rgb(255, 80, 80)
-        };
-        if comic {
-            for y in y0.saturating_sub(1)..=(y0 + 5).min(fb.height().saturating_sub(1)) {
-                for x in warn_x.saturating_sub(1)..=(warn_x + 3).min(fb.width().saturating_sub(1)) {
-                    fb.set_pixel(x, y, Color::rgb(0, 0, 0));
-                }
-            }
-        }
-        draw_glyph(fb, '!', warn_x, y0, warn_color);
-    }
-}
-
-/// Render the active render-mode badge (e.g. "COLOR" / "COMIC") beside the hunger bar.
-pub fn render_mode_indicator(fb: &mut Framebuffer, label: &str, comic: bool) {
-    let char_w = 4;
-    let x0 = BAR_MARGIN + BAR_WIDTH + 7;
-    let y0 = BAR_MARGIN;
-    let total_w = label.len() * char_w;
-
-    if x0 + total_w >= fb.width() || y0 + 5 >= fb.height() {
-        return;
-    }
-
-    if comic {
         for y in y0.saturating_sub(1)..=(y0 + 5).min(fb.height().saturating_sub(1)) {
-            for x in x0.saturating_sub(1)..(x0 + total_w).min(fb.width()) {
+            for x in warn_x.saturating_sub(1)..=(warn_x + 3).min(fb.width().saturating_sub(1)) {
                 fb.set_pixel(x, y, Color::rgb(0, 0, 0));
             }
         }
-    }
-
-    let color = if comic {
-        Color::rgb(255, 255, 255)
-    } else {
-        Color::rgb(150, 150, 150)
-    };
-    for (ci, ch) in label.chars().enumerate() {
-        draw_glyph(fb, ch, x0 + ci * char_w, y0, color);
+        draw_glyph(fb, '!', warn_x, y0, Color::rgb(255, 255, 255));
     }
 }
 
@@ -178,6 +143,14 @@ pub fn render_floor_indicator(
     // Small dots showing total floors (bottom = 1F, top = top floor, like elevator).
     // Active floor uses a wider 3px marker in comic mode so it stands out by shape too.
     let dot_x = x0 + text.len() * char_w + 2;
+    if comic {
+        // Black plate so the dots survive a bright ceiling (Issue #62).
+        for y in y0.saturating_sub(1)..(y0 + total_floors * 3).min(fb.height()) {
+            for x in dot_x.saturating_sub(2)..(dot_x + 4).min(fb.width()) {
+                fb.set_pixel(x, y, Color::rgb(0, 0, 0));
+            }
+        }
+    }
     for f in 0..total_floors {
         let dot_y = y0 + (total_floors - 1 - f) * 3;
         let is_current = f + 1 == current_floor;
@@ -185,7 +158,7 @@ pub fn render_floor_indicator(
             if is_current {
                 (Color::rgb(255, 255, 255), 3)
             } else {
-                (Color::rgb(130, 130, 130), 1)
+                (Color::rgb(255, 255, 255), 1)
             }
         } else if is_current {
             (Color::rgb(255, 200, 50), 2)

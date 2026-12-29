@@ -137,6 +137,18 @@ pub fn apply(fb: &mut Framebuffer) {
     }
 }
 
+/// For the lottery screen, which is only text on black: every lit pixel
+/// becomes paper, so grey glyphs are never broken up by a screentone.
+pub fn whiten_text(fb: &mut Framebuffer) {
+    for y in 0..fb.height() {
+        for x in 0..fb.width() {
+            if fb.get_pixel(x, y) != INK {
+                fb.set_pixel(x, y, PAPER);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +163,20 @@ mod tests {
         assert_eq!(comic, RenderMode::Comic);
         assert_eq!(comic.label(), "COMIC");
         assert_eq!(comic.toggle(), RenderMode::Color);
+    }
+
+    #[test]
+    fn whitened_text_survives_the_tone_pass() {
+        let mut fb = Framebuffer::new(8, 8);
+        fb.set_pixel(3, 3, Color::rgb(160, 160, 160));
+        whiten_text(&mut fb);
+        apply(&mut fb);
+        for y in 0..8 {
+            for x in 0..8 {
+                let want = if (x, y) == (3, 3) { PAPER } else { INK };
+                assert_eq!(fb.get_pixel(x, y), want, "({x},{y})");
+            }
+        }
     }
 
     #[test]

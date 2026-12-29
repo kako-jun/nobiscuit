@@ -120,17 +120,17 @@ All notable changes to nobiscuit are documented in this file. The format is base
   garden green.
 
 ### Added
-- Comic display mode (#46): `T` toggles between colour and a
-  black & white screentone rendering. The finished framebuffer is
-  post-processed — luminance is quantised into 6 brightness bands,
-  each drawn at a fixed ink density with a 4x4 Bayer halftone, so
-  the 3D view, minimap and HUD all become manga tones at once.
-  In the 3D view, walls, floors and doors stay distinguishable by
-  tone band, and colour-coded UI remains readable: the hunger bar
-  by length and
-  band, and the minimap via a comic-mode grayscale palette whose
-  wall/floor gap still separates after the blend, with the other
-  tile kinds brightness-ordered and the markers at the extremes.
+- Comic render mode (#46, #62, drawing techniques from #49): `T`
+  toggles between colour and black & white manga rendering. The
+  finished frame goes through `comic.rs`: six screentone bands, 1px
+  ink lines on the darker side of luminance and colour edges, and a
+  lift for vivid pickups so biscuits read as bright inked objects.
+  Text, HUD plates and markers are drawn in solid black and white so
+  the tone never breaks them up; low hunger adds a `!` beside the
+  bar; the minimap is opaque, with a distinct glyph per tile kind
+  (3x3 px when the whole map fits, 2x2 otherwise), a checkered rim
+  around the explored area and a ringed player marker. Colour mode
+  is unaffected.
 - Room blocks (#47): role sets are placed as spatial blocks —
   composed parts of the house — instead of being scattered room by
   room. The water set (toilet / bath / kitchen) goes to one
@@ -225,16 +225,6 @@ All notable changes to nobiscuit are documented in this file. The format is base
   bit-identical either — only the totals coincide.
 
 ### Added
-- Comic (monochrome manga) render mode (#46): press `T` during play to
-  toggle between **Color** (default) and **Comic** (pure black-and-white
-  with six luminance-banded screentones — solid ink, sparse dots, diagonal
-  hatching, 50% halftone, light dots, and solid paper) applied as a final
-  framebuffer post-processing pass (`comic.rs`) without altering textures
-  or maze generation. The active render mode is shown in the HUD, and
-  color-dependent UI cues remain legible by shape and contrast in comic
-  mode (a `!` warning glyph beside the hunger bar at low hunger, wider
-  active floor marker, high-contrast player marker on the minimap, and
-  un-dithered bitmap text).
 - Player control modes (#12, PR #37 by @xingmangzxy, rebased onto the
   #38/#30/#33 world): press `C` during play to toggle between **Classic**
   (grid steps, 90-degree turns — the default) and **Modern** (continuous

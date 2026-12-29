@@ -2474,7 +2474,6 @@ fn comic_mode_postprocess_converts_full_scene_and_preserves_ui_cues() {
         true,
     );
     ui::render_hunger_bar(&mut fb, 0.2, true);
-    ui::render_mode_indicator(&mut fb, comic::RenderMode::Comic.label(), true);
     ui::render_floor_indicator(&mut fb, 1, world.floors.len(), true);
 
     comic::apply(&mut fb);
@@ -2508,5 +2507,18 @@ fn comic_mode_postprocess_converts_full_scene_and_preserves_ui_cues() {
     for y in [4usize, 5, 6, 8] {
         assert_eq!(fb_low.get_pixel(27, y), comic::PAPER);
         assert_eq!(fb_ok.get_pixel(27, y), comic::INK);
+    }
+}
+
+/// Issue #62: every floor dot survives the comic tone pass.
+#[test]
+fn comic_floor_dots_all_survive_the_tone_pass() {
+    let mut fb = Framebuffer::new(80, 48);
+    fb.clear(Color::rgb(255, 255, 255));
+    ui::render_floor_indicator(&mut fb, 1, 3, true);
+    comic::apply(&mut fb);
+    // Dots sit at x = 4 + "1F" (8 px) + 2 = 14, rows 10, 13 and 16.
+    for y in [10, 13, 16] {
+        assert_eq!(fb.get_pixel(14, y), comic::PAPER, "dot at row {y}");
     }
 }
