@@ -18,8 +18,10 @@ All notable changes to nobiscuit are documented in this file. The format is base
   the biscuit's exact silhouette at the biscuit's height, differing
   only in colour, so the goal read as a green biscuit — is now a
   box-bodied machine with a drum window, at machine height (the
-  green identity colour is unchanged). Also removed a stale test comment that still called
-  the top floor "the goal template". The rest of the audited area
+  green identity colour is unchanged). Also removed stale text
+  that still described the abolished goal premise (a test comment
+  calling the top floor "the goal template"; CLAUDE.md's goal
+  template / GOAL tile mentions). The rest of the audited area
   (spawn, proximity trigger, clear screen, retry flow) was checked
   and needed no changes.
 

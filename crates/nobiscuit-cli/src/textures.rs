@@ -780,8 +780,12 @@ mod tests {
         assert_eq!(GARAGARA_DEF.height_scale, 0.55);
         assert_eq!(GARAGARA_DEF.pattern.len(), 8);
         assert!(GARAGARA_DEF.pattern.iter().all(|row| row.len() == 10));
-        // The '+' drum-window ring is part of the machine read.
-        assert!(GARAGARA_DEF.pattern.iter().any(|row| row.contains('+')));
+        // The '+' drum-window ring is part of the machine read:
+        // pin its frame rows, not just any stray '+'.
+        assert_eq!(GARAGARA_DEF.pattern[2], "###++++###");
+        assert_eq!(GARAGARA_DEF.pattern[5], "###++++###");
+        assert!(GARAGARA_DEF.pattern[3].contains("+####+"));
+        assert!(GARAGARA_DEF.pattern[4].contains("+####+"));
         // Both stand on the floor (no floating).
         assert_eq!(GARAGARA_DEF.float_offset_scale, 0.0);
         assert_eq!(BISCUIT_DEF.float_offset_scale, 0.0);

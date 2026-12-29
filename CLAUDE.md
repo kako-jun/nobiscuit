@@ -16,7 +16,7 @@ termray (extracted from the former `nobiscuit-engine`) owns the generic raycasti
 - **Framebuffer**: termray writes `Color` pixels to a width x height buffer. Height = terminal rows * 2 (half-block doubles vertical resolution).
 - **DDA raycasting**: One ray per screen column. Grid traversal to find wall hits. Fisheye correction applied by camera.
 - **Delta flushing**: Terminal renderer double-buffers. Only changed cells emit ANSI escape sequences. Critical for 30fps.
-- **TileMap trait**: termray operates on `&dyn TileMap`. nobiscuit provides `NobiscuitMap` with custom `is_solid` (goals, stairs and pass-through windows are walkable; closed doors/decorative windows/shoji are solid).
+- **TileMap trait**: termray operates on `&dyn TileMap`. nobiscuit provides `NobiscuitMap` with custom `is_solid` (stairs and pass-through windows are walkable; closed doors/decorative windows/shoji are solid).
 - **Trait-based textures**: `NobiscuitTextures` implements termray's `WallTexturer`, `FloorTexturer`, and `SpriteArt`. All Japanese-house styling lives in `crates/nobiscuit-cli/src/textures.rs`.
 
 ## Build & run
@@ -40,7 +40,7 @@ cargo clippy                        # lint
 | minimap.rs | Semi-transparent 2D map overlay |
 | game.rs | Game state (hunger, biscuit pickup, escape) |
 | ui.rs | HUD (hunger bar, bitmap font messages) |
-| tiles.rs | Nobiscuit tile IDs (GOAL, WINDOW, STAIRS, DOORS, SHOJI) |
+| tiles.rs | Nobiscuit tile IDs (WINDOW, STAIRS, DOORS, SHOJI; the GOAL id is retired since #55) |
 | nobiscuit_map.rs | NobiscuitMap: TileMap impl with nobiscuit-aware is_solid |
 | windows.rs | Walk-through window frames with per-pixel depth compositing |
 | textures.rs | WallTexturer / FloorTexturer / SpriteArt implementations (fusuma/shoji/tatami/biscuit) |
