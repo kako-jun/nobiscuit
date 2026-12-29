@@ -105,6 +105,12 @@ pub const SPRITE_DESK: u8 = 5;
 pub const SPRITE_TANSU: u8 = 6;
 pub const SPRITE_TV: u8 = 7;
 pub const SPRITE_FRIDGE: u8 = 8;
+/// The closet (oshiire) of the Nobita furniture set (Issue #58):
+/// desk + closet + green carpet dress a bedroom as "Nobita's room".
+/// The start room, the secret goal room and the fake Nobita rooms
+/// all carry the identical set, so furniture never identifies the
+/// real goal room — only the garagara does.
+pub const SPRITE_CLOSET: u8 = 9;
 
 /// A floor in the world: its map, its sprites, the per-cell floor
 /// materials implied by the room roles (Issue #38), the rooms the
@@ -189,7 +195,33 @@ impl World {
                             place_garagara(&map, goal_room, spawn_here, &mut sprites);
                         }
                     }
-                    place_furniture(&map, &rooms, &mut sprites, spawn_here, rng);
+                    // The start room and the goal room carry the
+                    // Nobita furniture set for real (Issue #58): the
+                    // generator flags decoy bedrooms, and these two
+                    // are forced to the identical set — green carpet
+                    // included — so the set never identifies them.
+                    // Only bedrooms are forced: the tiny-world
+                    // fallbacks can put the goal in another role,
+                    // which keeps its own dressing.
+                    let mut floor_kinds = floor_kinds;
+                    let mut forced: Vec<usize> = Vec::new();
+                    if i == start_floor {
+                        forced.push(start_idx);
+                    }
+                    if goal.0 == i && !forced.contains(&goal.1) {
+                        forced.push(goal.1);
+                    }
+                    forced
+                        .retain(|&idx| rooms.get(idx).is_some_and(|r| r.role == RoomRole::Bedroom));
+                    for &idx in &forced {
+                        let room = &rooms[idx];
+                        for y in room.y..room.y + room.h {
+                            for x in room.x..room.x + room.w {
+                                floor_kinds[y * map.width() + x] = FloorKind::Carpet;
+                            }
+                        }
+                    }
+                    place_furniture(&map, &rooms, &mut sprites, spawn_here, &forced, rng);
                     floors.push(Floor {
                         map,
                         sprites,
@@ -624,11 +656,21 @@ fn place_floor_items(
 /// in the kitchen. Furniture is a sprite on a free corner/edge cell of the
 /// room; it never replaces a biscuit, the garagara, a stair or — on the
 /// start floor — the spawn cell (`avoid`).
+///
+/// Nobita-set bedrooms (Issue #58) — the ones the generator flagged as
+/// fakes plus the start and goal rooms passed in `forced_nobita` —
+/// instead take the full Nobita set, a desk and a closet, over the
+/// green carpet laid by the generator (fakes) or by `World::new` (the
+/// forced two). The set is guaranteed: if biscuits crowd out a set
+/// piece, one biscuit in the room is evicted for it, the same
+/// two-tier approach as `place_garagara` — a fake missing its closet
+/// would be tellable from the real rooms, which defeats the decoy.
 fn place_furniture(
     map: &NobiscuitMap,
     rooms: &[maze::Room],
     sprites: &mut Vec<Sprite>,
     avoid: Option<(usize, usize)>,
+    forced_nobita: &[usize],
     rng: &mut impl Rng,
 ) {
     let occupied = |sprites: &[Sprite], x: usize, y: usize| {
@@ -636,26 +678,35 @@ fn place_furniture(
             .iter()
             .any(|s| s.x == x as f64 + 0.5 && s.y == y as f64 + 0.5)
     };
-    for room in rooms {
-        let kinds: &[u8] = match room.role {
-            RoomRole::Living => &[SPRITE_TV, SPRITE_DESK],
-            RoomRole::Bedroom => &[SPRITE_DESK, SPRITE_TANSU],
-            RoomRole::Kitchen => &[SPRITE_FRIDGE],
-            _ => &[],
-        };
-        let count = match room.role {
-            RoomRole::Living => 2.min(kinds.len()),
-            // A larger bedroom takes both a desk and a tansu; a small one
-            // takes one of them.
-            RoomRole::Bedroom => {
-                if room.w * room.h >= 15 {
-                    2
-                } else {
-                    1
-                }
+    for (idx, room) in rooms.iter().enumerate() {
+        let nobita_set = room.nobita || forced_nobita.contains(&idx);
+        let kinds: &[u8] = if nobita_set {
+            &[SPRITE_DESK, SPRITE_CLOSET]
+        } else {
+            match room.role {
+                RoomRole::Living => &[SPRITE_TV, SPRITE_DESK],
+                RoomRole::Bedroom => &[SPRITE_DESK, SPRITE_TANSU],
+                RoomRole::Kitchen => &[SPRITE_FRIDGE],
+                _ => &[],
             }
-            RoomRole::Kitchen => 1,
-            _ => 0,
+        };
+        let count = if nobita_set {
+            kinds.len()
+        } else {
+            match room.role {
+                RoomRole::Living => 2.min(kinds.len()),
+                // A larger bedroom takes both a desk and a tansu; a small one
+                // takes one of them.
+                RoomRole::Bedroom => {
+                    if room.w * room.h >= 15 {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                RoomRole::Kitchen => 1,
+                _ => 0,
+            }
         };
         if count == 0 {
             continue;
@@ -673,7 +724,7 @@ fn place_furniture(
             std::cmp::Reverse(corner)
         });
         let mut kinds: Vec<u8> = kinds.to_vec();
-        if room.role == RoomRole::Bedroom {
+        if room.role == RoomRole::Bedroom && !nobita_set {
             kinds.shuffle(rng);
         }
         let mut placed = 0;
@@ -692,6 +743,26 @@ fn place_furniture(
                     sprite_type: kind,
                 });
                 placed += 1;
+            } else if nobita_set {
+                // Complete the set even in a biscuit-crowded room:
+                // evict one biscuit inside this room for the piece.
+                if let Some(&(x, y)) = cells.iter().find(|&&(x, y)| {
+                    avoid != Some((x, y))
+                        && map.get(x as i32, y as i32) == Some(TILE_EMPTY)
+                        && sprites.iter().any(|s| {
+                            s.sprite_type == SPRITE_BISCUIT
+                                && s.x == x as f64 + 0.5
+                                && s.y == y as f64 + 0.5
+                        })
+                }) {
+                    sprites.retain(|s| !(s.x == x as f64 + 0.5 && s.y == y as f64 + 0.5));
+                    sprites.push(Sprite {
+                        x: x as f64 + 0.5,
+                        y: y as f64 + 0.5,
+                        sprite_type: kind,
+                    });
+                    placed += 1;
+                }
             }
         }
     }
@@ -1002,6 +1073,7 @@ mod tests {
             w: 3,
             h: 3,
             role,
+            nobita: false,
         }
     }
 
@@ -1077,5 +1149,111 @@ mod tests {
         let view: Vec<&[maze::Room]> = vec![&floor0];
         let mut rng = StdRng::seed_from_u64(0);
         assert_eq!(choose_goal_room(&view, (0, 0), &mut rng), (0, 0));
+    }
+
+    /// Issue #58: the Nobita furniture set — desk, closet, green
+    /// carpet — is identical on the start room, the secret goal room
+    /// and every fake Nobita room, so furniture can never identify
+    /// the real goal room. The only distinction is the garagara:
+    /// exactly one exists in the world, it sits in the goal room,
+    /// and no fake ever holds one.
+    #[test]
+    fn nobita_set_is_identical_for_real_and_fake_rooms() {
+        // The furniture signature of a room: (desk inside, closet
+        // inside, every floor cell carpeted).
+        let signature = |floor: &Floor, room: &maze::Room, width: usize| {
+            let inside = |s: &Sprite| {
+                let (x, y) = (s.x as usize, s.y as usize);
+                room.contains(x, y)
+            };
+            let desk = floor
+                .sprites
+                .iter()
+                .any(|s| s.sprite_type == SPRITE_DESK && inside(s));
+            let closet = floor
+                .sprites
+                .iter()
+                .any(|s| s.sprite_type == SPRITE_CLOSET && inside(s));
+            let carpet = (room.y..room.y + room.h).all(|y| {
+                (room.x..room.x + room.w)
+                    .all(|x| floor.floor_kinds[y * width + x] == FloorKind::Carpet)
+            });
+            (desk, closet, carpet)
+        };
+        let mut fakes_seen = 0usize;
+        for seed in 0..30u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let world = World::new(3, 31, 25, &mut rng);
+            // The garagara: exactly one, in the goal room.
+            let garagara: Vec<(usize, &Sprite)> = world
+                .floors
+                .iter()
+                .enumerate()
+                .flat_map(|(f, floor)| {
+                    floor
+                        .sprites
+                        .iter()
+                        .filter(|s| s.sprite_type == SPRITE_GARAGARA)
+                        .map(move |s| (f, s))
+                })
+                .collect();
+            assert_eq!(garagara.len(), 1, "seed={seed}");
+            let (goal_floor, g) = garagara[0];
+            let goal_room = world.floors[goal_floor]
+                .rooms
+                .iter()
+                .find(|r| r.contains(g.x as usize, g.y as usize))
+                .copied()
+                .expect("garagara stands in a room");
+            assert_eq!(goal_room.role, RoomRole::Bedroom, "seed={seed}");
+            assert_eq!(
+                signature(&world.floors[goal_floor], &goal_room, 31),
+                (true, true, true),
+                "goal room lacks the full Nobita set seed={seed}"
+            );
+            // The start room: the top-floor room holding the spawn.
+            let top = &world.floors[world.floors.len() - 1];
+            let start_room = top
+                .rooms
+                .iter()
+                .find(|r| r.contains(world.spawn.0, world.spawn.1))
+                .copied()
+                .expect("spawn stands in a room");
+            assert_eq!(
+                signature(top, &start_room, 31),
+                (true, true, true),
+                "start room lacks the full Nobita set seed={seed}"
+            );
+            // Every fake: the identical signature, and no garagara.
+            // A generator-flagged room can be CHOSEN as the goal
+            // room — then it is the real one, garagara and all — so
+            // the goal room itself is excluded here (it was asserted
+            // above); fakes are the flagged rooms that are neither
+            // the start room nor the goal room.
+            for (f, floor) in world.floors.iter().enumerate() {
+                for room in &floor.rooms {
+                    let is_goal_room = f == goal_floor
+                        && (room.x, room.y, room.w, room.h)
+                            == (goal_room.x, goal_room.y, goal_room.w, goal_room.h);
+                    if !room.nobita || is_goal_room {
+                        continue;
+                    }
+                    fakes_seen += 1;
+                    assert_eq!(
+                        signature(floor, room, 31),
+                        (true, true, true),
+                        "fake Nobita room tellable by furniture seed={seed} floor={f}"
+                    );
+                    assert!(
+                        !floor.sprites.iter().any(|s| {
+                            s.sprite_type == SPRITE_GARAGARA
+                                && room.contains(s.x as usize, s.y as usize)
+                        }),
+                        "fake holds the garagara seed={seed} floor={f}"
+                    );
+                }
+            }
+        }
+        assert!(fakes_seen > 0, "no fake Nobita room in the whole sweep");
     }
 }

@@ -277,8 +277,12 @@ fn main_corridor_is_width_two_with_network_entrances_each_side() {
             x1 - x0 + 1 >= min_len,
             "corridor too short seed={seed} {w}x{h}"
         );
+        // Issue #58 adaptation: a full-band span is legitimate as a
+        // corridor run — by construction it only happens when the
+        // span reaches CORRIDOR_LONG_MIN_CELLS, so a wall-to-wall
+        // corridor shorter than that is still a failure.
         assert!(
-            x0 > 1 || x1 < w - 2,
+            x0 > 1 || x1 < w - 2 || x1 - x0 + 1 >= maze::CORRIDOR_LONG_MIN_CELLS,
             "corridor still spans wall to wall seed={seed} {w}x{h}"
         );
         // Entrances per side: rooms on that side of the main corridor
@@ -1519,7 +1523,9 @@ fn roles_present_and_doors_follow_roles() {
             let (m, rooms) = maze::generate_maze(w, h, &mut StdRng::seed_from_u64(seed));
             let count = |role: RoomRole| rooms.iter().filter(|r| r.role == role).count();
             assert_eq!(count(RoomRole::Genkan), 1, "seed={seed} {w}x{h}");
-            assert_eq!(count(RoomRole::Living), 1, "seed={seed} {w}x{h}");
+            // Issue #58: living rooms may multiply (same-role runs),
+            // so this is >= 1 since #58; it asserted == 1 before.
+            assert!(count(RoomRole::Living) >= 1, "seed={seed} {w}x{h}");
             assert!(count(RoomRole::Toilet) >= 1, "seed={seed} {w}x{h}");
             assert!(count(RoomRole::Bath) >= 1, "seed={seed} {w}x{h}");
             assert!(count(RoomRole::Kitchen) >= 1, "seed={seed} {w}x{h}");
@@ -1655,13 +1661,17 @@ fn biscuit_totals_taper_with_world_size() {
     // through a window). The exact totals below were measured on
     // the merged #54 + #55 stream (on the #55-only stream spins=16
     // read 4,335; the merged stream's extra kitchens move it +1).
+    // Issue #58 moves only spins=16, by +1: a role-run conversion
+    // on one of seed 42's twelve floors changes an opening there,
+    // adding an empty tile (and with it one biscuit). The other
+    // tiers are unchanged on the shipped stream.
     let tiers: [(u32, usize, usize); 6] = [
         (1, 35, 34),
         (3, 140, 139),
         (5, 270, 270),
         (8, 750, 758),
         (11, 1900, 1913),
-        (16, 4300, 4336),
+        (16, 4300, 4337),
     ];
     let mut densities: Vec<f64> = Vec::new();
     for (spins, guideline, exact) in tiers {
