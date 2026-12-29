@@ -3,8 +3,8 @@ use termray::TileMap;
 use crate::nobiscuit_map::NobiscuitMap;
 use crate::tiles::{
     FloorKind, TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_EMPTY,
-    TILE_GOAL, TILE_SHOJI, TILE_STAIRS_DOWN, TILE_STAIRS_UP, TILE_VOID, TILE_WALL, TILE_WINDOW,
-    TILE_WINDOW_PASS, TileType,
+    TILE_SHOJI, TILE_STAIRS_DOWN, TILE_STAIRS_UP, TILE_WALL, TILE_WINDOW, TILE_WINDOW_PASS,
+    TileType,
 };
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -2137,7 +2137,6 @@ fn is_passable(tile: Option<TileType>) -> bool {
         tile,
         Some(
             TILE_EMPTY
-                | TILE_GOAL
                 | TILE_STAIRS_UP
                 | TILE_STAIRS_DOWN
                 | TILE_DOOR_FUSUMA
@@ -2167,8 +2166,7 @@ fn reachable_cells(map: &NobiscuitMap, width: usize, height: usize) -> Vec<bool>
     while let Some((x, y)) = queue.pop_front() {
         for (dx, dy) in DIRS4 {
             // Generated floors are a torus (Issue #44): the flood fill
-            // wraps across the seam. On the goal floor the ring is all
-            // wall/VOID, so wrapping changes nothing there.
+            // wraps across the seam.
             let nx = wrap_coord(x as i32 + dx, width);
             let ny = wrap_coord(y as i32 + dy, height);
             let idx = ny * width + nx;
@@ -2186,43 +2184,6 @@ fn verify_connectivity(map: &NobiscuitMap, width: usize, height: usize) -> bool 
     (0..height).all(|y| {
         (0..width).all(|x| !is_passable(map.get(x as i32, y as i32)) || visited[y * width + x])
     })
-}
-
-fn seal_void_boundaries(map: &mut NobiscuitMap, width: usize, height: usize) {
-    const DIRS8: [(i32, i32); 8] = [
-        (1, 0),
-        (-1, 0),
-        (0, 1),
-        (0, -1),
-        (1, 1),
-        (1, -1),
-        (-1, 1),
-        (-1, -1),
-    ];
-
-    // Collect cells to convert (avoid mutating while iterating)
-    let mut to_wall: Vec<(usize, usize)> = Vec::new();
-
-    // Outer ring is always WALL (never VOID), so skip edges
-    for y in 1..height - 1 {
-        for x in 1..width - 1 {
-            if map.get(x as i32, y as i32) != Some(TILE_VOID) {
-                continue;
-            }
-            let has_walkable_neighbor = DIRS8.iter().any(|&(dx, dy)| {
-                let nx = x as i32 + dx;
-                let ny = y as i32 + dy;
-                !map.is_solid(nx, ny)
-            });
-            if has_walkable_neighbor {
-                to_wall.push((x, y));
-            }
-        }
-    }
-
-    for (x, y) in to_wall {
-        map.set(x, y, TILE_WALL);
-    }
 }
 
 /// Which end of a floor boundary a floor sits on (Issue #30): the lower
@@ -2402,8 +2363,8 @@ pub struct WorldPlan {
     pub bands: Vec<BandPlan>,
     /// Staircases per floor boundary, indexed by boundary: usually one
     /// shaft, occasionally several side by side in the boundary's slot
-    /// band on an anomaly boundary (Issue #45). The goal boundary
-    /// always holds exactly one.
+    /// band on an anomaly boundary (Issue #45). Every boundary is
+    /// treated the same way (Issue #55: there is no goal boundary).
     pub shafts: Vec<Vec<Shaft>>,
     pub num_floors: usize,
 }
@@ -2412,10 +2373,6 @@ impl WorldPlan {
     pub fn new(width: usize, height: usize, num_floors: usize, rng: &mut impl Rng) -> Self {
         let bands = compose_bands(width, height, num_floors, rng);
         let len = if width >= 21 { 4 } else { 2 };
-        // The entry-side segment beside a staircase needs room for a real
-        // room (interior >= 3), so the shaft never starts west of x=5.
-        let sx_min = 5;
-        let sx_max = width.saturating_sub(len + 7).max(sx_min);
         let slot_y = |slot: usize| {
             bands
                 .iter()
@@ -2427,21 +2384,6 @@ impl WorldPlan {
             let Some(y) = slot_y(b % 2) else {
                 break; // slot band was dropped on a degenerate floor size
             };
-            if b == num_floors - 2 {
-                // The goal boundary: the goal floor needs corridor + door +
-                // room beyond the top landing, so keep the shaft west and
-                // always ascending eastward. The goal floor template is
-                // built around a single staircase, so this boundary never
-                // takes the multi-shaft anomaly (Issue #45).
-                let gmax = width.saturating_sub(len + 9).max(sx_min).min(sx_max);
-                shafts.push(vec![Shaft {
-                    x: rng.gen_range(sx_min..=gmax),
-                    y,
-                    len,
-                    dir: 1,
-                }]);
-                continue;
-            }
             let dir = if rng.gen_bool(0.5) { 1 } else { -1 };
             // 階段だらけ (Issue #45): a few boundaries grow 2-4 shafts
             // side by side instead of one. The roll is per boundary and
@@ -2895,89 +2837,16 @@ pub fn generate_planned_floor_annotated(
     (map, rooms, kinds, corridors, report, blocks)
 }
 
-/// Build the goal floor for the top level around its boundary staircase:
-/// the descending stairwell run, a short corridor through the top
-/// landing's exit, a fusuma, and Nobita's room with the GOAL in the
-/// center. The rest of the floor is VOID, sealed with walls.
-fn generate_goal_floor(
-    width: usize,
-    height: usize,
-    shaft: &Shaft,
-) -> (NobiscuitMap, Vec<ShaftOnFloor>) {
-    debug_assert!(
-        width % 2 == 1 && height % 2 == 1,
-        "maze dimensions must be odd"
-    );
-    debug_assert!(shaft.dir >= 0, "goal staircases always ascend eastward");
-    let mut map = NobiscuitMap::new(width, height);
-
-    // Interior VOID (outer ring stays WALL from NobiscuitMap::new).
-    for y in 1..height - 1 {
-        for x in 1..width - 1 {
-            map.set(x, y, TILE_VOID);
-        }
-    }
-
-    let s = shaft;
-    for cy in s.y..=s.y + 1 {
-        for cx in s.x..=s.max_x() {
-            map.set(cx, cy, TILE_STAIRS_DOWN);
-        }
-    }
-    // Exit opening beyond the top landing, then corridor, fusuma, room.
-    let open_x = s.max_x() + 1;
-    map.set(open_x, s.y, TILE_EMPTY);
-    let avail = (width - 2).saturating_sub(open_x + 1) + 1;
-    // East of the opening the layout needs at least a corridor cell, the
-    // fusuma and a minimal room before the outer wall. Below that the
-    // writes would fall on/behind the outer wall and the GOAL would be
-    // dropped silently (NobiscuitMap::set ignores out-of-bounds), so
-    // fail loudly on sub-minimum widths instead.
-    assert!(
-        avail >= 4,
-        "goal floor too narrow: width {width}, stairwell ends at x={}",
-        s.max_x()
-    );
-    let corridor_len = if avail >= 2 + 1 + 5 { 2 } else { 1 };
-    let room_w = avail.saturating_sub(corridor_len + 1).max(1);
-    for cy in s.y..=s.y + 1 {
-        for cx in open_x + 1..open_x + 1 + corridor_len {
-            map.set(cx, cy, TILE_EMPTY);
-        }
-    }
-    let door_x = open_x + corridor_len + 1;
-    map.set(door_x, s.y, TILE_DOOR_FUSUMA);
-    map.set(door_x, s.y + 1, TILE_WALL);
-    let room_x = door_x + 1;
-    let room_y = s.y.saturating_sub(1).max(1);
-    for cy in room_y..room_y + 3 {
-        for cx in room_x..room_x + room_w {
-            map.set(cx, cy, TILE_EMPTY);
-        }
-    }
-    map.set(room_x + room_w / 2, s.y, TILE_GOAL);
-
-    // Seal VOID cells adjacent to walkable cells so the stair foot and
-    // room walls never leak black VOID into the rays.
-    seal_void_boundaries(&mut map, width, height);
-
-    (
-        map,
-        vec![ShaftOnFloor {
-            shaft: *s,
-            end: StairEnd::Upper,
-            boundary: 0,
-        }],
-    )
-}
-
 /// Generate one floor of a world from its shared plan (Issue #30).
-/// Ordinary floors are connected by construction. Connectivity is verified
-/// in ALL builds (not just debug): if a generated floor ever fails the
-/// flood fill, the rng stream has advanced, so regenerating produces a
-/// different layout with the next seed state instead of shipping a broken
-/// floor (Issue #38). The plan (bands and staircases) is fixed across
-/// retries — only the per-floor layout details are redrawn.
+/// Every floor — the top one included — is an ordinary planned floor
+/// (Issue #55: the fixed goal-floor template is abolished; there are
+/// no special rooms). Floors are connected by construction.
+/// Connectivity is verified in ALL builds (not just debug): if a
+/// generated floor ever fails the flood fill, the rng stream has
+/// advanced, so regenerating produces a different layout with the
+/// next seed state instead of shipping a broken floor (Issue #38).
+/// The plan (bands and staircases) is fixed across retries — only
+/// the per-floor layout details are redrawn.
 pub fn generate_floor_full(
     width: usize,
     height: usize,
@@ -2986,43 +2855,7 @@ pub fn generate_floor_full(
     plan: &WorldPlan,
     rng: &mut impl Rng,
 ) -> (NobiscuitMap, Vec<Room>, Vec<FloorKind>, Vec<ShaftOnFloor>) {
-    if floor_index == total_floors - 1 && total_floors > 0 {
-        // The goal floor is built around its boundary staircase. A
-        // one-floor world has no boundary: its staircase is a virtual one
-        // on the west side, and the start is its top landing.
-        let shaft = if total_floors == 1 {
-            Shaft {
-                x: 2,
-                y: (height / 2).saturating_sub(1).max(1),
-                len: if width >= 21 { 4 } else { 2 },
-                dir: 1,
-            }
-        } else {
-            // The goal floor MUST be built around the same shaft as the
-            // top ordinary floor's up-staircase. Substituting any other
-            // shaft would silently desync the two floors and make the
-            // world unwinnable, so fail loudly instead.
-            plan.shafts
-                .get(floor_index - 1)
-                .and_then(|group| group.first())
-                .copied()
-                .expect("world plan must contain the top boundary shaft for the goal floor")
-        };
-        let (map, mut shafts) = generate_goal_floor(width, height, &shaft);
-        shafts[0].boundary = floor_index.saturating_sub(1);
-        let mut kinds = vec![FloorKind::Tatami; width * height];
-        for cy in shaft.y..=shaft.y + 1 {
-            for cx in shaft.x..=shaft.max_x() {
-                kinds[cy * width + cx] = FloorKind::Wood;
-            }
-            for cx in shaft.max_x() + 1..width - 1 {
-                if map.get(cx as i32, cy as i32) == Some(TILE_EMPTY) {
-                    kinds[cy * width + cx] = FloorKind::Wood;
-                }
-            }
-        }
-        return (map, Vec::new(), kinds, shafts);
-    }
+    let _ = total_floors; // kept for call-site symmetry; no floor is special
     let floor_shafts = plan.shafts_for_floor(floor_index);
     for _attempt in 0..100 {
         let (map, rooms, kinds, _) =
@@ -3060,6 +2893,7 @@ pub fn generate_floor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tiles::TILE_VOID;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
@@ -3138,26 +2972,33 @@ mod tests {
         }
     }
 
-    /// The top floor uses the fixed template: exactly one GOAL and no STAIRS_UP.
+    /// The top floor is an ordinary planned floor (Issue #55,
+    /// adapted from `top_floor_has_goal_and_template`): no template,
+    /// no VOID anywhere, no STAIRS_UP above the top boundary, rooms
+    /// like any other floor, and fully connected. The old oracle
+    /// pinned the abolished goal template (exactly one GOAL tile);
+    /// the GOAL tile itself no longer exists.
     #[test]
-    fn top_floor_has_goal_and_template() {
+    fn top_floor_is_an_ordinary_floor() {
         for seed in 0..50u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             for &(w, h) in &[(15, 13), (31, 25), (61, 45)] {
-                let map = generate_floor(w, h, 2, 3, &mut rng);
-                let mut goals = 0;
+                let (map, rooms, _, _) =
+                    generate_floor_full(w, h, 2, 3, &WorldPlan::deterministic(w, h, 3), &mut rng);
                 let mut ups = 0;
                 for y in 0..h {
                     for x in 0..w {
                         match map.get(x as i32, y as i32) {
-                            Some(TILE_GOAL) => goals += 1,
                             Some(TILE_STAIRS_UP) => ups += 1,
+                            Some(TILE_VOID) => {
+                                panic!("seed={seed} {w}x{h}: VOID on the top floor")
+                            }
                             _ => {}
                         }
                     }
                 }
-                assert_eq!(goals, 1, "seed={seed} {w}x{h}: goal count");
                 assert_eq!(ups, 0, "seed={seed} {w}x{h}: stairs-up count");
+                assert!(!rooms.is_empty(), "seed={seed} {w}x{h}: no rooms");
                 assert!(verify_connectivity(&map, w, h));
             }
         }
@@ -3685,8 +3526,11 @@ mod tests {
 
     /// Issue #45: anomaly staircase groups share their slot band row
     /// and direction, keep a >= 3-wide room gap between neighbours and
-    /// the usual outer margins, and the goal boundary always stays
-    /// single. Clusters actually occur across seeds and sizes.
+    /// the usual outer margins. Clusters actually occur across seeds
+    /// and sizes. (Issue #55 adaptation: the old "goal boundary always
+    /// stays single" assertion is gone — there is no goal boundary;
+    /// every boundary, the top one included, rolls the anomaly like
+    /// any other.)
     #[test]
     fn anomaly_stair_groups_are_spaced_and_share_a_band() {
         let mut multi = 0;
@@ -3695,11 +3539,6 @@ mod tests {
                 let mut rng = StdRng::seed_from_u64(seed);
                 let plan = WorldPlan::new(w, h, nf, &mut rng);
                 assert_eq!(plan.shafts.len(), nf - 1, "seed={seed} {w}x{h}");
-                assert_eq!(
-                    plan.shafts[nf - 2].len(),
-                    1,
-                    "goal boundary must stay single seed={seed} {w}x{h}"
-                );
                 for g in &plan.shafts {
                     if g.len() >= 2 {
                         multi += 1;
@@ -3943,17 +3782,17 @@ mod tests {
                 );
             }
         }
-        // Staircase clusters: rate per non-goal boundary, both slots,
-        // both halves of the floor.
+        // Staircase clusters: rate per boundary, both slots, both
+        // halves of the floor. (Issue #55 adaptation: the last
+        // boundary is no longer skipped as the "goal boundary" — all
+        // boundaries are eligible, so the sample covers 3 boundaries
+        // per plan instead of 2.)
         let (mut multi, mut bounds, mut west, mut east) = (0usize, 0usize, 0usize, 0usize);
         let mut slots = [0usize; 2];
         for seed in 0..400u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let plan = WorldPlan::new(31, 25, 4, &mut rng);
             for (b, g) in plan.shafts.iter().enumerate() {
-                if b + 1 == plan.shafts.len() {
-                    continue; // goal boundary
-                }
                 bounds += 1;
                 if g.len() >= 2 {
                     multi += 1;
@@ -3969,8 +3808,9 @@ mod tests {
             }
         }
         let rate = multi as f64 / bounds as f64;
-        // Measured 31/800 on this fixed seed set; the band catches a
-        // halved or doubled ANOMALY_STAIRS_CHANCE.
+        // Measured 36/1200 on this fixed seed set (all boundaries
+        // counted since Issue #55); the band catches a halved or
+        // doubled ANOMALY_STAIRS_CHANCE.
         assert!(
             (0.022..=0.06).contains(&rate),
             "multi-shaft boundary rate {multi}/{bounds}"

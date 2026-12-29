@@ -56,7 +56,6 @@ fn labels(m: &NobiscuitMap, open: bool) -> Vec<usize> {
             let pass = |x: usize, y: usize| {
                 let t = m.get(x as i32, y as i32).unwrap();
                 t == TILE_EMPTY
-                    || t == TILE_GOAL
                     || t == TILE_STAIRS_UP
                     || t == TILE_STAIRS_DOWN
                     || (open && opening(t))
@@ -352,10 +351,12 @@ fn world_items_and_stairs_reachable() {
                         .map(|s| s.shaft.cols() * 2)
                         .sum::<usize>()
                 };
+                // (Issue #55 adaptation: the TILE_GOAL row is gone —
+                // there is no goal tile or goal floor; the garagara is
+                // a sprite, pinned by `garagara_sits_in_a_secret_bedroom`.)
                 for (t, count) in [
                     (TILE_STAIRS_UP, shaft_area(maze::StairEnd::Lower)),
                     (TILE_STAIRS_DOWN, shaft_area(maze::StairEnd::Upper)),
-                    (TILE_GOAL, usize::from(i == 2)),
                 ] {
                     assert_eq!(
                         all.iter().filter(|&&v| v == t).count(),
@@ -469,11 +470,15 @@ fn anomaly_multi_shaft_boundary_round_trips() {
 }
 
 /// Issue #45 pinned encounters on the game's own generation path:
-/// seed 1 floor 0 grows a door zone, seed 63 floor 0 a window run.
-/// (The window-run seed was 46 until Issue #47: block formation
-/// changed which pairs can join a run and shifted the rng stream;
-/// seed 63's run sits on the same wall line, 16. The door-zone pin
-/// is unchanged.)
+/// seed 1 floor 0 grows a door zone, seed 46 floor 0 a window run.
+/// (History: the window-run seed was 46 under #45, moved to 63 by
+/// Issue #47's block formation, and Issue #55's stream shift — the
+/// goal-boundary plan draws are gone and World::new generates all
+/// floors before placing items — restored 46, on the same wall
+/// line, 16. The door zone stayed on seed 1 but its regions moved
+/// to [3, 4, 5, 28, 29, 31]: rooms 3/4/5 at the north edge and
+/// 28/29 at the south edge, joined across the seam, plus region 31,
+/// the corridor.)
 /// The annotated replication consumes the rng exactly as `World::new`
 /// does for floor 0, so its map must equal the real World floor cell
 /// for cell — the anomalies verified here are the ones in the game.
@@ -517,9 +522,9 @@ fn anomaly_pinned_encounters_match_world_floors() {
     let zone = report.door_zone.expect("seed 1 floor 0 grows a door zone");
     assert_eq!(
         zone,
-        vec![0, 3, 4, 6, 30],
+        vec![3, 4, 5, 28, 29, 31],
         "seed 1 door zone regions moved (the zone straddles the seam: \
-         region 0 at the west edge, 3/4/6 at the east, 30 the corridor)"
+         regions 3/4/5 at the north edge, 28/29 at the south, 31 the corridor)"
     );
     let owner = owner_of(&rooms, &corridors);
     let mut zone_doors = 0;
@@ -552,9 +557,9 @@ fn anomaly_pinned_encounters_match_world_floors() {
         zone_doors >= 3,
         "door zone carries only {zone_doors} doors in the real World floor"
     );
-    // Window run, seed 63.
-    let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(63));
-    let mut rng = StdRng::seed_from_u64(63);
+    // Window run, seed 46.
+    let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(46));
+    let mut rng = StdRng::seed_from_u64(46);
     let plan = maze::WorldPlan::new(31, 25, 3, &mut rng);
     let (map, rooms, _, corridors, report, _) = maze::generate_planned_floor_annotated(
         31,
@@ -565,11 +570,11 @@ fn anomaly_pinned_encounters_match_world_floors() {
     );
     assert!(
         same_floor(&map, &world.floors[0].map),
-        "seed 63 replication diverged from World::new"
+        "seed 46 replication diverged from World::new"
     );
     let run = report
         .window_run
-        .expect("seed 63 floor 0 grows a window run");
+        .expect("seed 46 floor 0 grows a window run");
     assert!(
         run.horizontal && run.line == 16,
         "pinned window run moved: {run:?}"
@@ -934,10 +939,12 @@ fn doors_close_at_distance_three_while_windows_remain_open() {
             map: m,
             sprites: vec![],
             floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            rooms: vec![],
             torus: false,
             shafts: vec![],
         }],
         current_floor: 0,
+        spawn: (1, 1),
     };
     let mut state = game::GameState::new();
     state.update(&mut world, 3.5, 3.5, 0.0);
@@ -1061,6 +1068,9 @@ fn stair_round_trip_via_resolve_move() {
 #[test]
 fn modern_mode_cannot_cross_through_a_door_planted_at_a_shaft_exit() {
     let mut world = game::World::new(2, 25, 19, &mut StdRng::seed_from_u64(42));
+    // Issue #55: World::new now starts on the top floor; this oracle
+    // drives the ground floor's staircase, so pin the floor.
+    world.current_floor = 0;
     let s = world.floors[0]
         .shafts
         .iter()
@@ -1114,6 +1124,8 @@ fn modern_mode_cannot_cross_through_a_door_planted_at_a_shaft_exit() {
 #[test]
 fn modern_mode_crossing_is_vetted_when_the_exit_is_edge_blocked() {
     let mut world = game::World::new(2, 25, 19, &mut StdRng::seed_from_u64(42));
+    world.current_floor = 0; // ground-floor oracle (Issue #55 note above)
+
     let s = world.floors[0]
         .shafts
         .iter()
@@ -1176,6 +1188,7 @@ fn modern_mode_vertical_crossing_switches_at_the_centre_boundary() {
                     map: lower,
                     sprites: vec![],
                     floor_kinds: kinds(),
+                    rooms: vec![],
                     torus: false,
                     shafts: vec![maze::ShaftOnFloor {
                         shaft,
@@ -1187,6 +1200,7 @@ fn modern_mode_vertical_crossing_switches_at_the_centre_boundary() {
                     map: upper,
                     sprites: vec![],
                     floor_kinds: kinds(),
+                    rooms: vec![],
                     torus: false,
                     shafts: vec![maze::ShaftOnFloor {
                         shaft,
@@ -1196,6 +1210,7 @@ fn modern_mode_vertical_crossing_switches_at_the_centre_boundary() {
                 },
             ],
             current_floor: 0,
+            spawn: (1, 1),
         };
         let start_y = if north { 2.5 } else { 4.5 };
         let mut player = player::Player::new(3.5, start_y);
@@ -1247,6 +1262,8 @@ fn modern_mode_vertical_crossing_switches_at_the_centre_boundary() {
 #[test]
 fn modern_mode_climbs_staircase_and_comes_back() {
     let mut world = game::World::new(2, 25, 19, &mut StdRng::seed_from_u64(42));
+    world.current_floor = 0; // ground-floor oracle (Issue #55 note above)
+
     let s = world.floors[0]
         .shafts
         .iter()
@@ -1339,7 +1356,10 @@ fn modern_mode_climbs_staircase_and_comes_back() {
 fn resolve_move_never_crosses_a_plain_wall() {
     // No first-match landing, no EMPTY fallback: a step into a wall away
     // from any staircase is simply blocked, even with a floor above.
-    let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(42));
+    // (Issue #55: World::new starts on the top floor now; this oracle
+    // resolves moves on the ground floor, so pin the floor.)
+    let mut world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(42));
+    world.current_floor = 0;
     assert_eq!(world.resolve_move(1, 1, 0, -1), None);
     assert_eq!(world.resolve_move(1, 1, -1, 0), None);
     // Beside a staircase: stepping sideways out of the shaft's north row
@@ -1359,14 +1379,18 @@ fn resolve_move_never_crosses_a_plain_wall() {
         world.resolve_move(mid_x, s.y as i32, 0, 1),
         Some((0, mid_x, s.y as i32 + 1))
     );
-    // Floor-0 Upper-end guard: in a one-floor world the goal shaft's
-    // sealed foot end must block (no underflow, no crossing to floor -1).
+    // One-floor worlds have no staircase at all (Issue #55
+    // adaptation: the old guard leaned on the abolished goal
+    // template's virtual shaft). Every step off the single floor is
+    // either a torus wrap or a wall — never a crossing to floor -1.
     let one = game::World::new(1, 15, 13, &mut StdRng::seed_from_u64(42));
-    let gs = one.floors[0].shafts[0].shaft;
-    assert_eq!(
-        one.resolve_move(gs.foot_col() as i32, gs.y as i32, -gs.dir, 0),
-        None
-    );
+    assert!(one.floors[0].shafts.is_empty());
+    let (sx, sy) = one.spawn;
+    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        if let Some((f, _, _)) = one.resolve_move(sx as i32, sy as i32, dx, dy) {
+            assert_eq!(f, 0, "one-floor world crossed floors");
+        }
+    }
 }
 
 #[test]
@@ -1426,20 +1450,35 @@ fn whole_world_is_one_connected_space_via_staircases() {
     }
 }
 
+/// Issue #55, one-floor world (adapted from
+/// `one_floor_start_reaches_goal_without_crossing_void`): there is
+/// no goal floor and no VOID — the single floor is an ordinary
+/// house, the player spawns in its start bedroom, and the garagara
+/// sprite is reachable from the spawn within the same floor.
 #[test]
-fn one_floor_start_reaches_goal_without_crossing_void() {
+fn one_floor_world_start_and_garagara_share_the_house() {
     let world = game::World::new(1, 15, 13, &mut StdRng::seed_from_u64(42));
+    assert_eq!(world.current_floor, 0);
     let (x, y) = world.start_position();
     let map = world.current_map();
     assert!(!map.is_solid(x as i32, y as i32));
+    assert!(
+        !cells(map).contains(&TILE_VOID),
+        "VOID leaked into a generated floor"
+    );
     let regions = labels(map, true);
     let start = regions[y as usize * 15 + x as usize];
     assert_ne!(start, usize::MAX);
-    let goal = cells(map)
+    let garagara = world
+        .current_sprites()
         .iter()
-        .position(|&tile| tile == TILE_GOAL)
-        .unwrap();
-    assert_eq!(regions[goal], start);
+        .find(|s| s.sprite_type == game::SPRITE_GARAGARA)
+        .expect("one-floor world has no garagara");
+    assert_eq!(
+        regions[garagara.y as usize * 15 + garagara.x as usize],
+        start,
+        "garagara not reachable from the spawn"
+    );
     for sprite in world.current_sprites() {
         assert_eq!(regions[sprite.y as usize * 15 + sprite.x as usize], start);
     }
@@ -1550,17 +1589,11 @@ fn release_mode_connectivity_over_many_seeds() {
             for floor in 0..3 {
                 let m = maze::generate_floor(w, h, floor, 3, &mut StdRng::seed_from_u64(seed));
                 let l = labels(&m, true);
-                // Ordinary floors start at (1,1); the goal floor's entrance
-                // is its down-stair.
-                let start = if floor == 2 {
-                    let pos = cells(&m)
-                        .iter()
-                        .position(|&t| t == TILE_STAIRS_DOWN)
-                        .expect("goal floor has no down stair");
-                    l[pos]
-                } else {
-                    l[w + 1]
-                };
+                // Every floor is an ordinary floor (Issue #55
+                // adaptation: the top floor is no longer the goal
+                // template entered by its down-stair), so (1,1) is a
+                // valid flood seed on all of them.
+                let start = l[w + 1];
                 assert_ne!(start, usize::MAX, "spawn sealed seed={seed} {w}x{h}");
                 assert!(
                     l.iter()
@@ -1596,48 +1629,39 @@ fn decorative_shoji_form_runs_not_scatter() {
 
 /// Issue #42: biscuit totals taper with world size. The per-floor count
 /// is BISCUIT_COUNT_FACTOR * sqrt(empty cells), capped at the old flat
-/// 1/3 density, so seed-42 totals land near the issue's guidelines
-/// (85 / 200 / 600 / 1,600 / 3,700) instead of growing linearly
-/// (85 / 274 / 1,531 / 6,637 / 23,734). Exact totals are pinned for
+/// 1/3 density, so seed-42 totals land near the guidelines (re-based
+/// by Issue #55 to 140 / 270 / 750 / 1,900 / 4,300 — see the table
+/// comment) instead of growing linearly. Exact totals are pinned for
 /// seed 42 (generation is deterministic); each must also sit within
 /// 15% of its guideline, and the biscuit share of empty cells must
 /// strictly shrink from tier to tier.
 #[test]
 fn biscuit_totals_taper_with_world_size() {
-    // (spins, guideline total from Issue #42, exact seed-42 total).
-    // The spins=1 row has no guideline in the issue: the single-floor
-    // world has only 17 empty cells, so it exercises the
-    // MIN_BISCUITS_PER_FLOOR clamp rather than the formula.
-    // The exact totals were re-measured for Issue #44: on the three
-    // largest tiers they rise by +1/+1/+2 — seam openings add a
-    // handful of EMPTY cells there, and the rng stream shifts (the
-    // decoration scans now cover the ring lines), moving placement
-    // and later floors' layouts. The smaller tiers' totals coincide
-    // with the old ones; their maps are not bit-identical.
-    // Re-measured again for Issue #45: the anomaly rolls (per-boundary
-    // in WorldPlan, per-floor in connect_regions) shift the rng stream
-    // once more, so spins=5 drops by 2 and the two largest tiers rise
-    // by 28 / 10; the other tiers coincide with the #44 values.
-    // Re-measured again for Issue #47: block formation changes the
-    // selected-opening set in connect_regions (intra-block doors are
-    // force-selected, window runs are built from contiguous chains),
-    // shifting the stream again — against the #45 values, spins=5
-    // rises by 1, spins=8 by 1, spins=11 drops by 2 and spins=16
-    // rises by 4; the other tiers coincide. (The intermediate #47
-    // values moved once more when the block tie-break hash was
-    // widened to the full 64 bits in review.)
-    // Re-measured again for Issue #54: extra kitchens change which
-    // openings may become windows (kitchens never open through a
-    // window), shifting the stream slightly — against the #47
-    // values, spins=11 rises by 1 and spins=16 drops by 1; the other
-    // tiers coincide.
+    // (spins, guideline total, exact seed-42 total).
+    // The guidelines were Issue #42's (85 / 200 / 600 / 1,600 /
+    // 3,700) until Issue #55 re-based them: the top floor used to be
+    // the goal template — a corridor and one room with the minimum
+    // biscuit clamp — and is now a full generated floor, so every
+    // multi-floor tier gains roughly one floor's worth of biscuits
+    // and the single-floor tier is a whole house (103 empty cells,
+    // exercising the 1/3 cap rather than the minimum clamp). The
+    // per-floor formula is unchanged, and the guard that matters —
+    // the biscuit share of empty cells strictly shrinking from tier
+    // to tier — is asserted below exactly as before. Earlier
+    // re-measurements: #44 (+1/+1/+2 on the largest tiers; seam
+    // openings and stream shift), #45 (spins=5 −2, largest tiers
+    // +28/+10; anomaly rolls), #47 (block formation stream shift),
+    // #54 (spins=11 +1, spins=16 −1; extra kitchens never open
+    // through a window). The exact totals below were measured on
+    // the merged #54 + #55 stream (on the #55-only stream spins=16
+    // read 4,335; the merged stream's extra kitchens move it +1).
     let tiers: [(u32, usize, usize); 6] = [
-        (1, 5, 5),
-        (3, 85, 74),
-        (5, 200, 188),
-        (8, 600, 624),
-        (11, 1600, 1715),
-        (16, 3700, 4042),
+        (1, 35, 34),
+        (3, 140, 139),
+        (5, 270, 270),
+        (8, 750, 758),
+        (11, 1900, 1913),
+        (16, 4300, 4336),
     ];
     let mut densities: Vec<f64> = Vec::new();
     for (spins, guideline, exact) in tiers {
@@ -1704,10 +1728,12 @@ fn biscuit_pickup_reveal_cadence_and_hunger_restore() {
             map: m,
             sprites,
             floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            rooms: vec![],
             torus: false,
             shafts: vec![],
         }],
         current_floor: 0,
+        spawn: (1, 1),
     };
     let mut state = game::GameState::new();
     assert!(!state.debug_mode, "test requires normal (non-debug) mode");
@@ -1768,10 +1794,12 @@ fn biscuit_flash_never_shortens_m_key_minimap() {
             map: m,
             sprites,
             floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            rooms: vec![],
             torus: false,
             shafts: vec![],
         }],
         current_floor: 0,
+        spawn: (1, 1),
     };
     let mut state = game::GameState::new();
     assert!(!state.debug_mode, "test requires normal (non-debug) mode");
@@ -1838,10 +1866,12 @@ fn resolve_move_wraps_on_torus_floors() {
             map: m,
             sprites: vec![],
             floor_kinds: kinds(),
+            rooms: vec![],
             shafts: vec![],
             torus: true,
         }],
         current_floor: 0,
+        spawn: (1, 1),
     };
     assert_eq!(world.resolve_move(8, 3, 1, 0), Some((0, 0, 3)), "east wrap");
     assert_eq!(
@@ -1873,10 +1903,12 @@ fn resolve_move_wraps_on_torus_floors() {
             map: walled,
             sprites: vec![],
             floor_kinds: kinds(),
+            rooms: vec![],
             shafts: vec![],
             torus: true,
         }],
         current_floor: 0,
+        spawn: (1, 1),
     };
     assert_eq!(world.resolve_move(8, 3, 1, 0), None, "wall across the seam");
 
@@ -1892,10 +1924,12 @@ fn resolve_move_wraps_on_torus_floors() {
             map: m,
             sprites: vec![],
             floor_kinds: kinds(),
+            rooms: vec![],
             shafts: vec![],
             torus: false,
         }],
         current_floor: 0,
+        spawn: (1, 1),
     };
     assert_eq!(world.resolve_move(8, 3, 1, 0), None);
     assert_eq!(world.resolve_move(0, 3, -1, 0), None);
@@ -1904,17 +1938,12 @@ fn resolve_move_wraps_on_torus_floors() {
 
 #[test]
 fn generated_worlds_wrap_and_stay_connected_on_the_torus() {
-    // Issue #44: in a generated world every floor except the goal
-    // floor is flagged torus, the goal floor is not, and an
-    // independent wrap-aware flood fill (not the generator's own)
-    // reaches every passable cell of each torus floor.
-    let passable = |t: u8| {
-        t == TILE_EMPTY
-            || t == TILE_GOAL
-            || t == TILE_STAIRS_UP
-            || t == TILE_STAIRS_DOWN
-            || opening(t)
-    };
+    // Issue #44 + #55: in a generated world EVERY floor is flagged
+    // torus (the goal floor's exemption was abolished with the
+    // template), and an independent wrap-aware flood fill (not the
+    // generator's own) reaches every passable cell of each floor.
+    let passable =
+        |t: u8| t == TILE_EMPTY || t == TILE_STAIRS_UP || t == TILE_STAIRS_DOWN || opening(t);
     for seed in [0u64, 1, 42] {
         for spins in [3u32, 5, 8] {
             let p = game::maze_params_from_spins(spins);
@@ -1926,14 +1955,7 @@ fn generated_worlds_wrap_and_stay_connected_on_the_torus() {
             );
             let (w, h) = (p.width, p.height);
             for (i, f) in world.floors.iter().enumerate() {
-                assert_eq!(
-                    f.torus,
-                    i + 1 < world.floors.len(),
-                    "floor {i} torus flag seed={seed} spins={spins}"
-                );
-                if !f.torus {
-                    continue;
-                }
+                assert!(f.torus, "floor {i} torus flag seed={seed} spins={spins}");
                 // Wrap-aware flood fill from the spawn cell.
                 let mut seen = vec![false; w * h];
                 let mut q = VecDeque::from([(1usize, 1usize)]);
@@ -2011,10 +2033,12 @@ fn modern_free_movement_wraps_across_the_seam() {
             map: m,
             sprites: vec![],
             floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 9 * 7]),
+            rooms: vec![],
             shafts: vec![],
             torus: true,
         }],
         current_floor: 0,
+        spawn: (1, 1),
     };
     let heights = heights::NobiscuitHeightMap::new(vec![], 9, 7);
     let mut p = player::Player::new(1.5, 3.5);
@@ -2043,6 +2067,200 @@ fn modern_free_movement_wraps_across_the_seam() {
         "expected the position to wrap back to the west edge, got x={}",
         p.camera.x
     );
+}
+
+/// Issue #55: exactly one garagara exists in a generated world. It
+/// stands in a bedroom-role room that is NOT the start room, while
+/// the player spawns in a bedroom on the top floor (current_floor
+/// starts there, start_position is that room's centre). The start
+/// room itself holds no garagara — returning there does nothing.
+#[test]
+fn garagara_sits_in_a_secret_bedroom() {
+    use maze::RoomRole;
+    for seed in [0u64, 1, 3, 7, 42, 99] {
+        for spins in [1u32, 3, 5, 8] {
+            let p = game::maze_params_from_spins(spins);
+            let world = game::World::new(
+                p.num_floors,
+                p.width,
+                p.height,
+                &mut StdRng::seed_from_u64(seed),
+            );
+            let top = world.floors.len() - 1;
+            assert_eq!(world.current_floor, top, "seed={seed} spins={spins}");
+            // The start room: the room containing the spawn cell on
+            // the top floor. It is a bedroom and holds no garagara.
+            let (sx, sy) = world.spawn;
+            let start_room = world.floors[top]
+                .rooms
+                .iter()
+                .find(|r| sx >= r.x && sx < r.x + r.w && sy >= r.y && sy < r.y + r.h)
+                .expect("spawn cell is not inside any room");
+            assert_eq!(
+                start_room.role,
+                RoomRole::Bedroom,
+                "start room not a bedroom seed={seed} spins={spins}"
+            );
+            assert_eq!(
+                world.start_position(),
+                (sx as f64 + 0.5, sy as f64 + 0.5),
+                "start_position disagrees with the spawn cell"
+            );
+            assert!(
+                !world.floors[top]
+                    .sprites
+                    .iter()
+                    .any(|s| s.sprite_type == game::SPRITE_GARAGARA
+                        && (s.x as usize) >= start_room.x
+                        && (s.x as usize) < start_room.x + start_room.w
+                        && (s.y as usize) >= start_room.y
+                        && (s.y as usize) < start_room.y + start_room.h),
+                "garagara in the start room seed={seed} spins={spins}"
+            );
+            // Exactly one garagara in the whole world, never in the
+            // start room. Its room is a bedroom whenever another
+            // bedroom exists anywhere; at the smallest tier a floor
+            // can hold a single bedroom (seed 0 spins=1: genkan,
+            // the start bedroom, living, bath, toilet), and then the
+            // documented Issue #55 fallback puts the garagara in a
+            // non-bedroom room instead.
+            let mut found = Vec::new();
+            for (f, floor) in world.floors.iter().enumerate() {
+                for s in &floor.sprites {
+                    if s.sprite_type == game::SPRITE_GARAGARA {
+                        found.push((f, s.x as usize, s.y as usize));
+                    }
+                }
+            }
+            assert_eq!(
+                found.len(),
+                1,
+                "garagara count seed={seed} spins={spins}: {found:?}"
+            );
+            let (gf, gx, gy) = found[0];
+            let goal_room = world.floors[gf]
+                .rooms
+                .iter()
+                .find(|r| gx >= r.x && gx < r.x + r.w && gy >= r.y && gy < r.y + r.h)
+                .expect("garagara is not inside any room");
+            assert!(
+                !(gf == top && std::ptr::eq(goal_room, start_room)),
+                "garagara room is the start room seed={seed} spins={spins}"
+            );
+            let another_bedroom_exists = world.floors.iter().enumerate().any(|(f, floor)| {
+                floor.rooms.iter().any(|r| {
+                    r.role == RoomRole::Bedroom && !(f == top && std::ptr::eq(r, start_room))
+                })
+            });
+            if another_bedroom_exists {
+                assert_eq!(
+                    goal_room.role,
+                    RoomRole::Bedroom,
+                    "garagara room not a bedroom seed={seed} spins={spins}"
+                );
+            }
+        }
+    }
+}
+
+/// Issue #55: the garagara room is not always the same place — over
+/// seeds it lands on different floors and in different rooms, so its
+/// choice carries no fixed positional tell.
+#[test]
+fn garagara_room_varies_across_seeds() {
+    let mut spots: HashSet<(usize, usize, usize)> = HashSet::new();
+    for seed in 0..30u64 {
+        let world = game::World::new(3, 31, 25, &mut StdRng::seed_from_u64(seed));
+        for (f, floor) in world.floors.iter().enumerate() {
+            for s in &floor.sprites {
+                if s.sprite_type == game::SPRITE_GARAGARA {
+                    spots.insert((f, s.x as usize, s.y as usize));
+                }
+            }
+        }
+    }
+    assert!(
+        spots.len() >= 10,
+        "garagara barely moves across seeds: {spots:?}"
+    );
+    let floors_seen: HashSet<usize> = spots.iter().map(|s| s.0).collect();
+    assert!(
+        floors_seen.len() >= 2,
+        "garagara confined to one floor: {floors_seen:?}"
+    );
+}
+
+/// Issue #55: stepping onto the garagara clears the game (fade-out
+/// begins); standing anywhere else — including in the start room —
+/// does not. There is no biscuit-count gate: the clear fires with
+/// zero biscuits eaten.
+#[test]
+fn reaching_the_garagara_clears_and_nothing_else_does() {
+    let mut m = NobiscuitMap::new(13, 9);
+    for y in 1..8 {
+        for x in 1..12 {
+            m.set(x, y, TILE_EMPTY);
+        }
+    }
+    let sprites = vec![
+        termray::Sprite {
+            x: 9.5,
+            y: 4.5,
+            sprite_type: game::SPRITE_GARAGARA,
+        },
+        termray::Sprite {
+            x: 3.5,
+            y: 4.5,
+            sprite_type: game::SPRITE_BISCUIT,
+        },
+    ];
+    let mut world = game::World {
+        floors: vec![game::Floor {
+            map: m,
+            sprites,
+            floor_kinds: std::rc::Rc::new(vec![tiles::FloorKind::Tatami; 13 * 9]),
+            rooms: vec![],
+            torus: false,
+            shafts: vec![],
+        }],
+        current_floor: 0,
+        spawn: (1, 1),
+    };
+    let mut state = game::GameState::new();
+    // Wandering the room (and eating a biscuit) clears nothing.
+    state.update(&mut world, 2.5, 4.5, 0.0);
+    assert!(!state.cleared);
+    state.update(&mut world, 3.5, 4.5, 0.0);
+    assert_eq!(state.biscuits_eaten, 1);
+    assert!(!state.cleared);
+    state.update(&mut world, 6.5, 2.5, 0.0);
+    assert!(!state.cleared);
+    // Reaching the garagara clears, with the fade-out ending.
+    state.update(&mut world, 9.5, 4.5, 0.0);
+    assert!(state.cleared, "garagara reach did not clear");
+    assert!(matches!(state.ending_phase, game::EndingPhase::FadeOut(_)));
+}
+
+/// Issue #55: in a generated world, standing at the spawn (inside
+/// the start room) at the start of play never clears — the garagara
+/// is somewhere else.
+#[test]
+fn standing_at_spawn_does_not_clear() {
+    for seed in [0u64, 42] {
+        for spins in [1u32, 3, 5] {
+            let p = game::maze_params_from_spins(spins);
+            let mut world = game::World::new(
+                p.num_floors,
+                p.width,
+                p.height,
+                &mut StdRng::seed_from_u64(seed),
+            );
+            let (x, y) = world.start_position();
+            let mut state = game::GameState::new();
+            state.update(&mut world, x, y, 0.0);
+            assert!(!state.cleared, "cleared at spawn seed={seed} spins={spins}");
+        }
+    }
 }
 
 /// Issue #47: on the game's own generation path (WorldPlan + planned

@@ -5,7 +5,9 @@
 
 pub use termray::{TILE_EMPTY, TILE_VOID, TILE_WALL, TileType};
 
-pub const TILE_GOAL: TileType = 3;
+// Tile 3 was TILE_GOAL until Issue #55 abolished the goal tile (the
+// garagara is a sprite in an ordinary room now); the id stays retired
+// so the remaining ids do not shift.
 pub const TILE_WINDOW: TileType = 4;
 pub const TILE_STAIRS_UP: TileType = 5;
 pub const TILE_STAIRS_DOWN: TileType = 6;

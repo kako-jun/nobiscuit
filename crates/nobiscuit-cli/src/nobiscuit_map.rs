@@ -1,14 +1,14 @@
 //! Nobiscuit map: dense grid with nobiscuit-aware `is_solid`.
 //!
 //! termray's bundled `GridMap` treats any non-EMPTY tile as solid, which is
-//! the right default but not what nobiscuit needs: goals and stairs are
+//! the right default but not what nobiscuit needs: stairs are
 //! walkable along with open interior windows; decorative windows, shoji and
 //! closed doors are solid.
 
 use termray::{TileMap, TileType};
 
 use crate::tiles::{
-    TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_EMPTY, TILE_GOAL,
+    TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_EMPTY,
     TILE_STAIRS_DOWN, TILE_STAIRS_UP, TILE_WALL, TILE_WINDOW_PASS,
 };
 
@@ -57,7 +57,6 @@ impl TileMap for NobiscuitMap {
         // so the intent — "doors are solid while closed" — stays visible in the source.
         match self.get(x, y) {
             Some(TILE_EMPTY)
-            | Some(TILE_GOAL)
             | Some(TILE_STAIRS_UP)
             | Some(TILE_STAIRS_DOWN)
             | Some(TILE_WINDOW_PASS) => false,
@@ -186,9 +185,11 @@ mod tests {
 
     #[test]
     fn walkable_tiles() {
+        // (Adapted for Issue #55: the TILE_GOAL cell is gone with the
+        // goal tile; the walkable set is EMPTY / stairs / window-pass.)
         let mut m = NobiscuitMap::new(4, 4);
         m.set(0, 0, TILE_EMPTY);
-        m.set(1, 0, TILE_GOAL);
+        m.set(1, 0, TILE_WINDOW_PASS);
         m.set(2, 0, TILE_STAIRS_UP);
         m.set(3, 0, TILE_STAIRS_DOWN);
         for x in 0..4 {

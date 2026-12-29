@@ -1,7 +1,7 @@
 use termray::{Color, Framebuffer, TileMap};
 
 use crate::tiles::{
-    TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_GOAL, TILE_SHOJI,
+    TILE_DOOR_FUSUMA, TILE_DOOR_GENKAN, TILE_DOOR_KITCHEN, TILE_DOOR_TOILET, TILE_SHOJI,
     TILE_STAIRS_DOWN, TILE_STAIRS_UP, TILE_VOID, TILE_WALL, TILE_WINDOW, TILE_WINDOW_PASS,
 };
 
@@ -46,8 +46,10 @@ pub fn render_minimap(
             // VOID tiles are not drawn on the minimap. On a wrapping
             // floor (Issue #44) there is no outer boundary — the ring
             // cells are ordinary floor and walls — so they are drawn
-            // like any other cell; on the goal floor the boundary walls
-            // stay hidden as before.
+            // like any other cell; on a non-wrapping floor (synthetic
+            // maps only since Issue #55) the boundary walls stay
+            // hidden as before. Sprites are never drawn here, so the
+            // minimap carries no clue to the garagara room (Issue #55).
             if tile == TILE_VOID
                 || (!wrap
                     && (mx == 0 || mx == map.width() - 1 || my == 0 || my == map.height() - 1))
@@ -72,11 +74,11 @@ pub fn render_minimap(
             // 0.4x, so only the widest gap is *guaranteed* to cross a
             // tone band over any common background — wall (30) vs floor
             // (175) — which keeps the map's structure readable. The
-            // remaining kinds are ordered by brightness (goal
-            // brightest, then shoji / window-pass / fusuma, stairs
-            // between wall and floor) and the markers sit at the
-            // extremes, so they separate from their surroundings in
-            // relative terms even where no band crossing is promised.
+            // remaining kinds are ordered by brightness (shoji /
+            // window-pass / fusuma brightest, stairs between wall and
+            // floor) and the markers sit at the extremes, so they
+            // separate from their surroundings in relative terms even
+            // where no band crossing is promised.
             // (The colour palette's wall/floor luminance gap, once
             // blended, is smaller than one band, which is why the
             // colour palette cannot be reused here.)
@@ -87,7 +89,6 @@ pub fn render_minimap(
                     TILE_WINDOW => gray(100),
                     TILE_WINDOW_PASS => gray(215),
                     TILE_SHOJI => gray(235),
-                    TILE_GOAL => gray(255),
                     TILE_STAIRS_UP => gray(135),
                     TILE_STAIRS_DOWN => gray(80),
                     TILE_DOOR_FUSUMA => gray(200),
@@ -102,7 +103,6 @@ pub fn render_minimap(
                     TILE_WINDOW => Color::rgb(80, 120, 180),
                     TILE_WINDOW_PASS => Color::rgb(80, 225, 200),
                     TILE_SHOJI => Color::rgb(240, 235, 220),
-                    TILE_GOAL => Color::rgb(255, 215, 0),
                     TILE_STAIRS_UP => Color::rgb(200, 150, 50),
                     TILE_STAIRS_DOWN => Color::rgb(150, 100, 30),
                     TILE_DOOR_FUSUMA => Color::rgb(220, 210, 190),

@@ -158,7 +158,7 @@ fn main() {
                 }
             }
             GamePhase::Playing => {
-                if state.is_alive && !state.escaped {
+                if state.is_alive && !state.cleared {
                     // Handle quit and toggles during normal play
                     match &input {
                         Some(GameInput::Quit) => break,
@@ -267,7 +267,7 @@ fn main() {
                     // Update game state (hunger, pickups, doors)
                     state.update(&mut world, player.camera.x, player.camera.y, dt);
                 } else {
-                    // Dead or escaped: advance ending phases
+                    // Dead or cleared: advance ending phases
                     match state.ending_phase {
                         EndingPhase::FadeOut(timer) => {
                             let new_timer = timer - dt;
@@ -349,7 +349,7 @@ fn main() {
                         // tiled TorusView with the camera shifted into
                         // the centre copy, so walls, floor, sprites and
                         // window light all continue across the seam.
-                        // The goal floor keeps the plain path below.
+                        // Non-wrapping floors keep the plain path below.
                         let torus_view = world
                             .torus_dims()
                             .map(|_| crate::nobiscuit_map::TorusView::new(current_map, MAX_DEPTH));
@@ -411,7 +411,7 @@ fn main() {
                         // Walls
                         render_walls(&mut fb, &rays, &tex, &heights, &render_camera, MAX_DEPTH);
 
-                        // Sprites (biscuits + goal + furniture)
+                        // Sprites (biscuits + garagara + furniture)
                         let projected = termray::project_sprites(
                             sprite_slice,
                             &render_camera,
