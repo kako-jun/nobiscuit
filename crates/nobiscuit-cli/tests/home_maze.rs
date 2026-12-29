@@ -2347,8 +2347,7 @@ fn room_blocks_form_on_planned_floors() {
         // Floor 0 only: between floors World::new also consumes rng
         // on sprite placement, which this replication does not model
         // (the Issue #45 pinned-encounter test replicates floor 0 for
-        // the same reason). The top floor is the goal template, not a
-        // planned floor.
+        // the same reason).
         for floor in [0usize] {
             let (map, rooms, _, corridors, _, blocks) = maze::generate_planned_floor_annotated(
                 31,

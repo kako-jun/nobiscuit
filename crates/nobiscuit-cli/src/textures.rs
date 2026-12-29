@@ -668,14 +668,26 @@ static BISCUIT_DEF: SpriteDef = SpriteDef {
     float_offset_scale: 0.0,
 };
 
-/// The garagara lottery machine (Issue #55): a round drum with a
-/// highlight, standing on the floor of its secret room (it floated
-/// when this art served the old GOAL marker; a machine sits).
+/// The garagara lottery machine (Issue #55): a box-bodied machine
+/// with the drum's round window on its front, sitting on the floor
+/// of its secret room. Until Issue #59 this art was the old GOAL
+/// marker's ball — the biscuit's exact silhouette at the biscuit's
+/// height (0.25), differing only in colour — so the goal read as a
+/// green biscuit in play. The box silhouette gives it a machine's
+/// shape at a machine's height; the green stays, as the goal's
+/// identity colour.
 static GARAGARA_DEF: SpriteDef = SpriteDef {
     pattern: &[
-        "..####..", ".######.", "###++###", "###+.###", "########", ".######.", "..####..",
+        "##########",
+        "##########",
+        "###++++###",
+        "##+####+##",
+        "##+####+##",
+        "###++++###",
+        "##########",
+        "##########",
     ],
-    height_scale: 0.25,
+    height_scale: 0.55,
     float_offset_scale: 0.0,
 };
 
@@ -747,6 +759,24 @@ impl SpriteArt for NobiscuitTextures {
 mod tests {
     use super::*;
     use termray::{FloorTexturer, HitSide, WallTexturer};
+
+    /// Issue #59: the garagara must not read as a biscuit. Until
+    /// the fix it shared the biscuit's silhouette at the biscuit's
+    /// height and differed only in colour; now its pattern (drum
+    /// on a stand) and height are its own.
+    #[test]
+    fn garagara_art_is_not_a_biscuit() {
+        assert_ne!(GARAGARA_DEF.pattern, BISCUIT_DEF.pattern);
+        assert!(
+            GARAGARA_DEF.height_scale > BISCUIT_DEF.height_scale,
+            "garagara height {} should exceed the biscuit's {}",
+            GARAGARA_DEF.height_scale,
+            BISCUIT_DEF.height_scale
+        );
+        // Both stand on the floor (no floating).
+        assert_eq!(GARAGARA_DEF.float_offset_scale, 0.0);
+        assert_eq!(BISCUIT_DEF.float_offset_scale, 0.0);
+    }
 
     #[test]
     fn ceiling_is_warm_indoor_off_white() {
