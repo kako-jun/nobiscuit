@@ -9,7 +9,7 @@ All notable changes to nobiscuit are documented in this file. The format is base
 ### Changed
 - Kitchens are no longer unique per floor (#54): beyond the water
   sets, leftover rooms may become extra kitchens — solo extras at
-  6 per mille per room, and on 10% of floors one consecutive run of
+  6 per mille per room, and on a 10% layout-hash roll one consecutive run of
   two or three adjacent kitchens — rolled on geometry hashes, so
   the placement is reproducible and position-independent and no rng
   is consumed. Ordinary single-kitchen floors stay the majority at

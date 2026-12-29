@@ -649,7 +649,7 @@ fn layout_roll(rooms: &[Room], salt: u64) -> u64 {
 /// principle: a bias must not be tied to a place):
 ///
 /// - a consecutive run: with `KITCHEN_RUN_CHANCE_PCT` percent, one
-///   chain of two or three mutually adjacent leftover rooms (paths of
+///   chain of two or three leftover rooms (paths of
 ///   three preferred when they exist) all become kitchens;
 /// - solo extras: every remaining leftover room independently
 ///   becomes a kitchen with `EXTRA_KITCHEN_PER_MILLE` per mille, so
@@ -3254,8 +3254,9 @@ mod tests {
     }
 
     /// Issue #54 pinned encounters at 31x25: seed 0 grows a connected
-    /// run of four kitchens; seed 5 holds two kitchens that are not
-    /// adjacent (solo extras / separate sets, no run).
+    /// cluster of four kitchens (the water-block kitchen plus a run of
+    /// three extras chained onto it); seed 5 holds two kitchens that
+    /// are not adjacent (solo extras / separate sets, no run).
     #[test]
     fn multiple_kitchens_pinned_seeds() {
         let mut rng = StdRng::seed_from_u64(0);
@@ -3364,6 +3365,54 @@ mod tests {
                 "zone {zone} holds {share:.2} of extra kitchens (zones: {zones:?})"
             );
         }
+    }
+
+    /// Issue #54: extra kitchens never join a block. Every kitchen
+    /// outside the water blocks must be a member of NO block at all
+    /// (living and bedroom blocks keep their own members' roles).
+    #[test]
+    fn extra_kitchens_are_never_block_members() {
+        for seed in 0..40u64 {
+            for &(w, h) in &[(31usize, 25usize), (61, 45)] {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let (_, rooms, _, _, _, blocks) = generate_maze_full_annotated(w, h, &mut rng);
+                let water: Vec<usize> = blocks
+                    .all_of_kind(BlockKind::Water)
+                    .iter()
+                    .flat_map(|b| b.members.clone())
+                    .collect();
+                for (i, r) in rooms.iter().enumerate() {
+                    if r.role == RoomRole::Kitchen && !water.contains(&i) {
+                        assert!(
+                            !blocks.blocks.iter().any(|b| b.members.contains(&i)),
+                            "extra kitchen {i} joined a block seed={seed} {w}x{h}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue #54: the run gate itself (the whole-layout hash roll)
+    /// fires at roughly its named rate, independently of the clusters
+    /// that solo extras and water-kitchen adjacency also produce.
+    /// Measured over seeds 0..200 at 31x25: 25 hits (12.5%).
+    #[test]
+    fn kitchen_run_gate_fires_at_its_named_rate() {
+        let mut hits = 0usize;
+        let n = 200u64;
+        for seed in 0..n {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (rooms, _) = layout(31, 25, &mut rng);
+            if layout_roll(&rooms, 54) < KITCHEN_RUN_CHANCE_PCT {
+                hits += 1;
+            }
+        }
+        let share = hits as f64 / n as f64;
+        assert!(
+            (0.05..=0.20).contains(&share),
+            "run gate share {share:.3} (hits={hits}/{n})"
+        );
     }
 
     /// Door type is a function of the role pair, symmetric by construction.
