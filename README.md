@@ -1,5 +1,8 @@
 # nobiscuit
 
+[![CI](https://github.com/kako-jun/nobiscuit/actions/workflows/ci.yml/badge.svg)](https://github.com/kako-jun/nobiscuit/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 <p>
   <a href="https://nostalgic.llll-ll.com"><img src="https://api.nostalgic.llll-ll.com/visit?action=increment&id=github-dd2ff686&format=image&theme=github" alt="Visitors" align="middle"></a>
   <a href="https://nostalgic.llll-ll.com/yokoso"><img src="https://api.nostalgic.llll-ll.com/yokoso?action=get&id=github-dd2ff686&format=image" alt="Welcome" align="middle"></a>
@@ -8,6 +11,8 @@
 TUI raycasting 3D maze game. DOOM-style first-person perspective rendered entirely in the terminal using half-block characters and 24-bit true color.
 
 Inspired by Doraemon's "Home Maze" episode — wander through an endless house, eat biscuits to survive, and find the garagara: it was in your room for the opening lottery, but once the game starts it has moved to some other bedroom, somewhere in the house, and nobody tells you where.
+
+Site: https://kako-jun.github.io/nobiscuit/
 
 ## Features
 
@@ -76,6 +81,22 @@ cargo build --release
 - Terminal with 24-bit true color support (most modern terminals)
 - Recommended size: 80x24 or larger
 
+## Reproducible exploration
+
+```bash
+NOBISCUIT_DEBUG=1 NOBISCUIT_SEED=42 NOBISCUIT_SPINS=5 cargo run --release
+```
+
+`NOBISCUIT_SEED` accepts an unsigned 64-bit integer. `NOBISCUIT_SPINS` accepts a
+positive 32-bit integer and skips the initial lottery; use at least 3 spins to
+explore generated floors (1–2 spins select only the fixed final room). Invalid
+values fall back to random generation or the normal lottery. The same seed and
+spin count reproduce the initial world on each launch; the opening placeholder
+uses a separate random stream. Single-floor games start at the final room entrance.
+Retry returns to
+the lottery and continues the same random stream. Debug mode reveals the minimap;
+W/S move, A/D turn, M toggles the map, and Q quits.
+
 ## Architecture
 
 nobiscuit is a thin binary on top of [`termray`](https://github.com/kako-jun/termray),
@@ -94,22 +115,23 @@ termray (external crate)
 
 The engine renders to an abstract framebuffer. The CLI converts it to half-block characters (`▀`) where each terminal cell represents 2 vertical pixels using foreground/background colors.
 
+## Documentation
+
+- [docs/game-design.md](docs/game-design.md)
+- [docs/specification.md](docs/specification.md)
+- [docs/architecture.md](docs/architecture.md)
+- [CHANGELOG.md](CHANGELOG.md)
+
+## Contributing
+
+Bug reports and bug-fix pull requests are welcome. Contributions are under the MIT License.
+
+## Author
+
+kako-jun — <https://llll-ll.com> / <https://github.com/kako-jun>
+
 ## License
 
-MIT
+[MIT](LICENSE)
 
-## Reproducible exploration
-
-```bash
-NOBISCUIT_DEBUG=1 NOBISCUIT_SEED=42 NOBISCUIT_SPINS=5 cargo run --release
-```
-
-`NOBISCUIT_SEED` accepts an unsigned 64-bit integer. `NOBISCUIT_SPINS` accepts a
-positive 32-bit integer and skips the initial lottery; use at least 3 spins to
-explore generated floors (1–2 spins select only the fixed final room). Invalid
-values fall back to random generation or the normal lottery. The same seed and
-spin count reproduce the initial world on each launch; the opening placeholder
-uses a separate random stream. Single-floor games start at the final room entrance.
-Retry returns to
-the lottery and continues the same random stream. Debug mode reveals the minimap;
-W/S move, A/D turn, M toggles the map, and Q quits.
+Third-party materials (code, fonts, images, data) remain under their own licenses.
