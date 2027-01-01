@@ -1,5 +1,10 @@
 # nobiscuit
 
+<p>
+  <a href="https://nostalgic.llll-ll.com"><img src="https://api.nostalgic.llll-ll.com/visit?action=increment&id=github-dd2ff686&format=image&theme=github" alt="Visitors" align="middle"></a>
+  <a href="https://nostalgic.llll-ll.com/yokoso"><img src="https://api.nostalgic.llll-ll.com/yokoso?action=get&id=github-dd2ff686&format=image" alt="Welcome" align="middle"></a>
+</p>
+
 TUI raycasting 3D maze game. DOOM-style first-person perspective rendered entirely in the terminal using half-block characters and 24-bit true color.
 
 Inspired by Doraemon's "Home Maze" episode — wander through an endless house, eat biscuits to survive, and find the garagara: it was in your room for the opening lottery, but once the game starts it has moved to some other bedroom, somewhere in the house, and nobody tells you where.
