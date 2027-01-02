@@ -1,7 +1,6 @@
 # nobiscuit
 
-[![CI](https://github.com/kako-jun/nobiscuit/actions/workflows/ci.yml/badge.svg)](https://github.com/kako-jun/nobiscuit/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/kako-jun/nobiscuit/actions/workflows/ci.yml/badge.svg)](https://github.com/kako-jun/nobiscuit/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/nobiscuit-cli.svg)](https://crates.io/crates/nobiscuit-cli) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <p>
   <a href="https://nostalgic.llll-ll.com"><img src="https://api.nostalgic.llll-ll.com/visit?action=increment&id=github-dd2ff686&format=image&theme=github" alt="Visitors" align="middle"></a>
